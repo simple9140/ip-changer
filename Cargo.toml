@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "ip-changer"
 version = "0.1.0"
 edition = "2021"
@@ -9,15 +9,17 @@ path = "src/main.rs"
 test = false  # bin에는 관리자 매니페스트가 붙으므로 테스트는 lib에서만
 
 [dependencies]
-# wgpu(DX12) 대신 OpenGL(glow) 렌더러만 사용
-eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "glow"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 ipconfig = "0.3"
 encoding_rs = "0.8"
+winsafe = { version = "0.0.29", features = ["gui"] }
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+[build-dependencies]
+embed-resource = "3.0.12"

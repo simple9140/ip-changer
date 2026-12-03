@@ -70,7 +70,8 @@ impl Route {
         format!("{}/{} → {}", self.dest.trim(), self.mask.trim(), via)
     }
 
-    fn validate(&self, n: usize) -> Vec<String> {
+    /// 라우트 하나 검증(n = 표시용 번호)
+    pub fn validate(&self, n: usize) -> Vec<String> {
         let mut errs = Vec::new();
         let tag = format!("라우트 {n}:");
         let dest = parse_ip(&format!("{tag} 대상 네트워크"), &self.dest);
@@ -127,6 +128,9 @@ pub struct ApplyPlan {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// 마지막으로 선택(저장·적용)한 인터페이스. 목록 맨 앞에 보여주고 새 프로필 기본값으로 씀.
+    /// (TOML에서 테이블 배열보다 앞에 와야 하므로 profiles보다 먼저 선언)
+    pub last_interface: String,
     pub profiles: Vec<Profile>,
 }
 
@@ -147,8 +151,12 @@ impl Config {
         }
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("설정 파일을 읽을 수 없습니다 ({}): {e}", path.display()))?;
-        toml::from_str(&text)
-            .map_err(|e| format!("설정 파일 형식 오류 ({}): {e}", path.display()))
+        Self::parse(&text).map_err(|e| format!("설정 파일 형식 오류 ({}): {e}", path.display()))
+    }
+
+    /// 메모장 등이 붙이는 UTF-8 BOM은 무시하고 읽음
+    pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -447,10 +455,40 @@ mod tests {
     }
 
     #[test]
+    fn reads_old_profiles_without_routes() {
+        // 라우트 기능 이전에 저장된 형식
+        let old = r#"
+[[profiles]]
+name = "회사"
+interface = "eth0"
+dhcp = false
+ip = "192.168.10.20"
+mask = "255.255.255.0"
+gateway = "192.168.10.1"
+dns1 = "1.1.1.1"
+dns2 = ""
+
+[[profiles]]
+name = "집"
+interface = "Wi-Fi"
+dhcp = true
+"#;
+        let cfg = Config::parse(old).unwrap();
+        assert_eq!(cfg.profiles.len(), 2);
+        // BOM이 붙은 파일도 읽힘
+        let with_bom = format!("\u{feff}{old}");
+        assert_eq!(Config::parse(&with_bom).unwrap().profiles.len(), 2);
+        assert!(cfg.profiles[0].routes.is_empty());
+        assert!(cfg.profiles[1].dhcp);
+        assert!(cfg.profiles.iter().all(|p| p.validate().is_empty()));
+    }
+
+    #[test]
     fn toml_roundtrip() {
-        let cfg = Config { profiles: vec![static_profile()] };
+        let cfg = Config { last_interface: "이더넷 2".into(), profiles: vec![static_profile()] };
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.profiles[0], cfg.profiles[0]);
+        assert_eq!(back.last_interface, "이더넷 2");
     }
 }

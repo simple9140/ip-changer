@@ -1,416 +1,480 @@
 // 릴리스 빌드에서 콘솔 창 숨김
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use eframe::egui;
+mod editor;
+mod popup;
+mod scale;
+
 use ip_changer::net::{self, AdapterInfo};
-use ip_changer::profile::{Config, Profile, Route};
-use std::sync::mpsc::{channel, Receiver};
+use ip_changer::profile::{Config, Profile};
+use scale::{place, place_px, sc, FontCache};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use winsafe::{self as w, co, gui, prelude::*};
 
-const GREEN: egui::Color32 = egui::Color32::from_rgb(40, 160, 70);
-const RED: egui::Color32 = egui::Color32::from_rgb(220, 50, 50);
-const ORANGE: egui::Color32 = egui::Color32::from_rgb(220, 140, 0);
+const W: i32 = 760; // 시작 클라이언트 크기(96 DPI 기준)
+const H: i32 = 560;
+const MIN_W: i32 = 600;
+const MIN_H: i32 = 420;
+const M: i32 = 10;
 
-fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("IP 변경기")
-            .with_inner_size([820.0, 600.0])
-            .with_min_inner_size([600.0, 420.0]),
-        ..Default::default()
-    };
-    eframe::run_native("IP 변경기", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+const ADAPTER_COLS: [(&str, i32); 5] = [("이름", 170), ("상태", 60), ("IPv4", 150), ("게이트웨이", 120), ("DNS", 210)];
+const PROFILE_COLS: [(&str, i32); 4] = [("이름", 140), ("인터페이스", 120), ("설정", 360), ("임시 라우트", 90)];
+
+thread_local! {
+    /// 작업 스레드가 끝났을 때 UI 스레드에서 메인 창을 찾기 위함
+    static MAIN: RefCell<Option<MainWindow>> = const { RefCell::new(None) };
 }
 
-/// 시스템 맑은 고딕을 불러와 한글 표시
-fn setup_fonts(ctx: &egui::Context) {
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
-    let path = std::path::Path::new(&windir).join(r"Fonts\malgun.ttf");
-    if let Ok(bytes) = std::fs::read(path) {
-        let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert(
-            "malgun".to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts.families.entry(family).or_default().insert(0, "malgun".to_owned());
-        }
-        ctx.set_fonts(fonts);
+struct State {
+    config: RefCell<Config>,
+    adapters: RefCell<Vec<AdapterInfo>>,
+    busy: Cell<bool>,
+    fonts: FontCache,
+}
+
+#[derive(Clone)]
+struct MainWindow {
+    wnd: gui::WindowMain,
+    lbl_adapters: gui::Label,
+    btn_refresh: gui::Button,
+    chk_all_adapters: gui::CheckBox,
+    lv_adapters: gui::ListView,
+    lbl_profiles: gui::Label,
+    lv_profiles: gui::ListView,
+    btn_apply: gui::Button,
+    btn_add: gui::Button,
+    btn_edit: gui::Button,
+    btn_delete: gui::Button,
+    status: gui::StatusBar,
+    st: Rc<State>,
+}
+
+fn main() {
+    let app = MainWindow::new();
+    app.events();
+    MAIN.with(|m| *m.borrow_mut() = Some(app.clone()));
+    if let Err(e) = app.wnd.run_main(None) {
+        let _ = w::HWND::NULL.MessageBox(&e.to_string(), "IP 변경기 오류", co::MB::ICONERROR);
     }
 }
 
-enum Status {
-    None,
-    Info(String),
-    Ok(String),
-    Err(String),
+fn list_view(wnd: &gui::WindowMain, cols: &[(&str, i32)]) -> gui::ListView {
+    let cols: Vec<(&str, i32)> = cols.iter().map(|(t, w)| (*t, gui::dpi_x(*w))).collect();
+    gui::ListView::new(
+        wnd,
+        gui::ListViewOpts {
+            size: (10, 10),
+            control_style: co::LVS::REPORT | co::LVS::NOSORTHEADER | co::LVS::SHOWSELALWAYS | co::LVS::SINGLESEL,
+            control_ex_style: co::LVS_EX::FULLROWSELECT | co::LVS_EX::GRIDLINES | co::LVS_EX::DOUBLEBUFFER,
+            columns: &cols,
+            ..Default::default()
+        },
+    )
 }
 
-struct Editor {
-    index: Option<usize>, // None = 새 프로필
-    profile: Profile,
-    errors: Vec<String>,
+fn button(wnd: &gui::WindowMain, text: &str) -> gui::Button {
+    gui::Button::new(wnd, gui::ButtonOpts { text, width: 10, height: 10, ..Default::default() })
 }
 
-struct App {
-    config: Config,
-    adapters: Vec<AdapterInfo>,
-    status: Status,
-    editor: Option<Editor>,
-    applying: Option<(String, Receiver<Result<usize, String>>)>,
-    confirm_delete: Option<usize>,
+fn label(wnd: &gui::WindowMain, text: &str) -> gui::Label {
+    gui::Label::new(wnd, gui::LabelOpts { text, size: (10, 10), ..Default::default() })
 }
 
-impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        setup_fonts(&cc.egui_ctx);
-        let (config, status) = match Config::load() {
-            Ok(c) => (c, Status::None),
-            Err(e) => (Config::default(), Status::Err(e)),
+impl MainWindow {
+    fn new() -> Self {
+        let wnd = gui::WindowMain::new(gui::WindowMainOpts {
+            title: "IP 변경기",
+            class_icon: gui::Icon::Id(1), // assets/app.rc의 1번 아이콘
+            size: gui::dpi(W, H),
+            style: co::WS::CAPTION
+                | co::WS::SYSMENU
+                | co::WS::CLIPCHILDREN
+                | co::WS::BORDER
+                | co::WS::VISIBLE
+                | co::WS::SIZEBOX
+                | co::WS::MINIMIZEBOX
+                | co::WS::MAXIMIZEBOX,
+            ..Default::default()
+        });
+        let (config, load_err) = match Config::load() {
+            Ok(c) => (c, None),
+            Err(e) => (Config::default(), Some(e)),
         };
-        let mut app = Self {
-            config,
-            adapters: Vec::new(),
-            status,
-            editor: None,
-            applying: None,
-            confirm_delete: None,
+        let app = Self {
+            lbl_adapters: label(&wnd, "현재 어댑터 상태"),
+            btn_refresh: button(&wnd, "새로고침"),
+            chk_all_adapters: gui::CheckBox::new(
+                &wnd,
+                gui::CheckBoxOpts { text: "모든 어댑터 표시", size: (10, 10), ..Default::default() },
+            ),
+            lv_adapters: list_view(&wnd, &ADAPTER_COLS),
+            lbl_profiles: label(&wnd, "프로필  (더블클릭: 적용)"),
+            lv_profiles: list_view(&wnd, &PROFILE_COLS),
+            btn_apply: button(&wnd, "적용"),
+            btn_add: button(&wnd, "추가"),
+            btn_edit: button(&wnd, "편집"),
+            btn_delete: button(&wnd, "삭제"),
+            status: gui::StatusBar::new(&wnd, &[gui::SbPart::Proportional(1)]),
+            wnd,
+            st: Rc::new(State {
+                config: RefCell::new(config),
+                adapters: RefCell::new(Vec::new()),
+                busy: Cell::new(false),
+                fonts: FontCache::default(),
+            }),
         };
-        app.refresh_adapters();
+        if let Some(e) = load_err {
+            // 창이 뜬 뒤 알림
+            let app2 = app.clone();
+            app.wnd.on().wm_activate_app(move |p| {
+                if p.is_being_activated {
+                    if let Some(e) = app2.take_pending(&e) {
+                        app2.error_box("설정 파일 오류", &e);
+                    }
+                }
+                Ok(())
+            });
+        }
         app
     }
 
-    fn refresh_adapters(&mut self) {
-        match net::list_adapters() {
-            Ok(a) => self.adapters = a,
-            Err(e) => self.status = Status::Err(e),
+    /// 설정 로드 오류를 한 번만 표시하기 위한 도우미
+    fn take_pending(&self, e: &str) -> Option<String> {
+        thread_local!(static SHOWN: Cell<bool> = const { Cell::new(false) });
+        SHOWN.with(|s| if s.replace(true) { None } else { Some(e.to_string()) })
+    }
+
+    fn dpi(&self) -> u32 {
+        scale::window_dpi(self.wnd.hwnd())
+    }
+
+    fn layout(&self) {
+        let dpi = self.dpi();
+        let Ok(rc) = self.wnd.hwnd().GetClientRect() else { return };
+        let cw = rc.right;
+        let sb_h = self.status.hwnd().GetWindowRect().map(|r| r.bottom - r.top).unwrap_or(0);
+        let ch = rc.bottom - sb_h;
+        let m = sc(M, dpi);
+
+        // 위: 어댑터
+        place(self.lbl_adapters.hwnd(), dpi, M, M + 6, 300, 20);
+        place_px(self.btn_refresh.hwnd(), cw - m - sc(100, dpi), m, sc(100, dpi), sc(28, dpi));
+        place_px(self.chk_all_adapters.hwnd(), cw - m - sc(100 + 12 + 150, dpi), m + sc(4, dpi), sc(150, dpi), sc(22, dpi));
+        let lv_a_y = m + sc(34, dpi);
+        let lv_a_h = sc(150, dpi);
+        place_px(self.lv_adapters.hwnd(), m, lv_a_y, cw - 2 * m, lv_a_h);
+
+        // 가운데: 프로필
+        let lbl_p_y = lv_a_y + lv_a_h + sc(12, dpi);
+        place_px(self.lbl_profiles.hwnd(), m, lbl_p_y, sc(400, dpi), sc(20, dpi));
+        let btn_h = sc(30, dpi);
+        let btn_y = ch - m - btn_h;
+        let lv_p_y = lbl_p_y + sc(24, dpi);
+        place_px(self.lv_profiles.hwnd(), m, lv_p_y, cw - 2 * m, (btn_y - sc(8, dpi) - lv_p_y).max(sc(40, dpi)));
+
+        // 아래: 버튼
+        let mut x = m;
+        for (b, w) in [(&self.btn_apply, 100), (&self.btn_add, 84), (&self.btn_edit, 84), (&self.btn_delete, 84)] {
+            place_px(b.hwnd(), x, btn_y, sc(w, dpi), btn_h);
+            x += sc(w + 8, dpi);
         }
     }
 
-    fn save(&mut self) {
-        if let Err(e) = self.config.save() {
-            self.status = Status::Err(e);
+    fn apply_dpi(&self, dpi: u32) {
+        self.st.fonts.apply(self.wnd.hwnd(), dpi);
+        for (lv, cols) in [(&self.lv_adapters, &ADAPTER_COLS[..]), (&self.lv_profiles, &PROFILE_COLS[..])] {
+            if let Ok(it) = lv.cols().iter() {
+                for (c, (_, w)) in it.zip(cols) {
+                    let _ = c.set_width(sc(*w, dpi));
+                }
+            }
+        }
+        // 상태 표시줄은 글꼴이 바뀌면 높이를 다시 계산하도록 WM_SIZE 전달
+        unsafe {
+            self.status.hwnd().SendMessage(w::msg::WmSize {
+                request: co::SIZE_R::RESTORED,
+                client_area: w::SIZE::default(),
+            });
+        }
+        self.layout();
+    }
+
+    fn set_status(&self, text: &str) {
+        if let Some(p) = self.status.parts().iter().next() {
+            let _ = p.set_text(text);
         }
     }
 
-    fn apply(&mut self, idx: usize, ctx: &egui::Context) {
-        let p = self.config.profiles[idx].clone();
-        self.refresh_adapters();
-        if !self.adapters.iter().any(|a| a.name == p.interface.trim()) {
-            self.status = Status::Err(format!(
-                "인터페이스 \"{}\"를 찾을 수 없습니다. 프로필을 편집해서 인터페이스를 다시 선택하세요.",
-                p.interface
-            ));
-            return;
+    fn error_box(&self, title: &str, msg: &str) {
+        popup::alert(self.wnd.hwnd(), title, msg, popup::Kind::Error);
+    }
+
+    fn refresh_adapters(&self) -> w::AnyResult<()> {
+        let list = match net::list_adapters() {
+            Ok(l) => l,
+            Err(e) => {
+                self.error_box("어댑터 조회 실패", &e);
+                return Ok(());
+            }
+        };
+        *self.st.adapters.borrow_mut() = list;
+        self.render_adapters()
+    }
+
+    /// 어댑터 목록 표시: 마지막 선택 → 연결됨 → (체크 시) 나머지
+    fn render_adapters(&self) -> w::AnyResult<()> {
+        let all = self.st.adapters.borrow();
+        let last = self.st.config.borrow().last_interface.clone();
+        let list = net::ordered(&all, &last, "", self.chk_all_adapters.is_checked());
+        self.lv_adapters.set_redraw(false);
+        self.lv_adapters.items().delete_all()?;
+        for a in list {
+            self.lv_adapters.items().add(
+                &[
+                    a.name.as_str(),
+                    if a.up { "연결됨" } else { "끊김" },
+                    &a.ipv4.join(", "),
+                    &a.gateways.join(", "),
+                    &a.dns.join(", "),
+                ],
+                None,
+                (),
+            )?;
+        }
+        self.lv_adapters.set_redraw(true);
+        Ok(())
+    }
+
+    /// 마지막으로 선택한 인터페이스 기억(저장·적용 시)
+    fn remember_interface(&self, iface: &str) {
+        let changed = {
+            let mut cfg = self.st.config.borrow_mut();
+            if cfg.last_interface != iface {
+                cfg.last_interface = iface.to_string();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.save();
+            let _ = self.render_adapters();
+        }
+    }
+
+    fn refresh_profiles(&self, select: Option<usize>) -> w::AnyResult<()> {
+        self.lv_profiles.items().delete_all()?;
+        for p in &self.st.config.borrow().profiles {
+            let routes = if p.routes.is_empty() { String::new() } else { format!("{}개", p.routes.len()) };
+            self.lv_profiles.items().add(&[p.name.as_str(), p.interface.as_str(), &p.summary(), &routes], None, ())?;
+        }
+        if let Some(i) = select {
+            if let Some(item) = self.lv_profiles.items().iter().nth(i) {
+                item.select(true)?.ensure_visible()?;
+            }
+        }
+        self.update_buttons();
+        Ok(())
+    }
+
+    fn selected_profile(&self) -> Option<usize> {
+        self.lv_profiles.items().iter_selected().next().map(|i| i.index() as usize)
+    }
+
+    fn update_buttons(&self) {
+        let sel = self.selected_profile().is_some();
+        let busy = self.st.busy.get();
+        self.btn_apply.hwnd().EnableWindow(sel && !busy);
+        self.btn_edit.hwnd().EnableWindow(sel && !busy);
+        self.btn_delete.hwnd().EnableWindow(sel && !busy);
+        self.btn_add.hwnd().EnableWindow(!busy);
+    }
+
+    fn save(&self) {
+        if let Err(e) = self.st.config.borrow().save() {
+            self.error_box("저장 실패", &e);
+        }
+    }
+
+    fn open_editor(&self, index: Option<usize>) -> w::AnyResult<()> {
+        if self.st.busy.get() {
+            return Ok(());
+        }
+        let _ = self.refresh_adapters();
+        let (title, profile) = match index {
+            Some(i) => ("프로필 편집", self.st.config.borrow().profiles[i].clone()),
+            None => {
+                // 기본 인터페이스: 마지막 선택 → 첫 번째 연결된 인터페이스
+                let last = self.st.config.borrow().last_interface.clone();
+                let adapters = self.st.adapters.borrow();
+                let iface = net::ordered(&adapters, &last, "", false)
+                    .first()
+                    .map(|a| a.name.clone())
+                    .unwrap_or(last);
+                ("새 프로필", Profile { interface: iface, mask: "255.255.255.0".into(), ..Default::default() })
+            }
+        };
+        let adapters = self.st.adapters.borrow().clone();
+        let last = self.st.config.borrow().last_interface.clone();
+        if let Some(p) = editor::show(&self.wnd, title, profile, &adapters, &last) {
+            let iface = p.interface.clone();
+            let sel = {
+                let mut cfg = self.st.config.borrow_mut();
+                match index {
+                    Some(i) => {
+                        cfg.profiles[i] = p;
+                        i
+                    }
+                    None => {
+                        cfg.profiles.push(p);
+                        cfg.profiles.len() - 1
+                    }
+                }
+            };
+            self.save();
+            self.remember_interface(&iface);
+            self.refresh_profiles(Some(sel))?;
+        }
+        Ok(())
+    }
+
+    fn delete_selected(&self) -> w::AnyResult<()> {
+        let Some(i) = self.selected_profile() else { return Ok(()) };
+        let name = self.st.config.borrow().profiles[i].name.clone();
+        if popup::confirm(self.wnd.hwnd(), "삭제 확인", &format!("\"{name}\" 프로필을 삭제할까요?")) {
+            self.st.config.borrow_mut().profiles.remove(i);
+            self.save();
+            self.refresh_profiles(None)?;
+        }
+        Ok(())
+    }
+
+    fn apply_selected(&self) -> w::AnyResult<()> {
+        let Some(i) = self.selected_profile() else { return Ok(()) };
+        if self.st.busy.get() {
+            return Ok(());
+        }
+        let (p, plan) = {
+            let cfg = self.st.config.borrow();
+            let p = cfg.profiles[i].clone();
+            let plan = p.apply_plan(&cfg.profiles);
+            (p, plan)
+        };
+        self.refresh_adapters()?;
+        if !self.st.adapters.borrow().iter().any(|a| a.name == p.interface.trim()) {
+            self.error_box(
+                "적용 실패",
+                &format!("인터페이스 \"{}\"를 찾을 수 없습니다.\n프로필을 편집해서 인터페이스를 다시 선택하세요.", p.interface),
+            );
+            return Ok(());
         }
         let errs = p.validate();
         if !errs.is_empty() {
-            self.status = Status::Err(errs.join("\n"));
-            return;
+            self.error_box("적용 실패", &errs.join("\n"));
+            return Ok(());
         }
-        let plan = p.apply_plan(&self.config.profiles);
-        let (tx, rx) = channel();
-        let ctx2 = ctx.clone();
+        self.remember_interface(p.interface.trim());
+        self.st.busy.set(true);
+        self.update_buttons();
+        self.set_status(&format!("\"{}\" 적용 중...", p.name));
+        let wnd = self.wnd.clone();
+        let name = p.name.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(net::execute(&plan));
-            ctx2.request_repaint();
-        });
-        self.status = Status::Info(format!("\"{}\" 적용 중...", p.name));
-        self.applying = Some((p.name, rx));
-    }
-
-    fn poll_apply(&mut self) {
-        if let Some((name, rx)) = &self.applying {
-            if let Ok(res) = rx.try_recv() {
-                self.status = match res {
-                    Ok(0) => Status::Ok(format!("\"{name}\" 적용 완료")),
-                    Ok(n) => Status::Ok(format!("\"{name}\" 적용 완료 (임시 라우트 {n}개 추가, 재부팅 시 사라짐)")),
-                    Err(e) => Status::Err(format!("\"{name}\" 적용 실패\n{e}")),
-                };
-                self.applying = None;
-                self.refresh_adapters();
-            }
-        }
-    }
-
-    fn adapters_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("현재 어댑터 상태");
-            if ui.button("새로고침").clicked() {
-                self.refresh_adapters();
-            }
-        });
-        egui::ScrollArea::vertical()
-            .id_salt("adapters")
-            .auto_shrink([false, false])
-            .max_height(150.0)
-            .show(ui, |ui| {
-                egui::Grid::new("adapter_grid").striped(true).num_columns(5).show(ui, |ui| {
-                    ui.strong("이름");
-                    ui.strong("상태");
-                    ui.strong("IPv4");
-                    ui.strong("게이트웨이");
-                    ui.strong("DNS");
-                    ui.end_row();
-                    for a in &self.adapters {
-                        ui.label(&a.name).on_hover_text(&a.description);
-                        if a.up {
-                            ui.colored_label(GREEN, "연결됨");
-                        } else {
-                            ui.weak("끊김");
-                        }
-                        ui.label(a.ipv4.join(", "));
-                        ui.label(a.gateways.join(", "));
-                        ui.label(a.dns.join(", "));
-                        ui.end_row();
+            let res = net::execute(&plan);
+            wnd.run_ui_thread(move || {
+                MAIN.with(|m| {
+                    if let Some(app) = m.borrow().as_ref() {
+                        app.apply_done(&name, res);
                     }
                 });
+                Ok(())
             });
+        });
+        Ok(())
     }
 
-    fn profiles_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("프로필");
-            if ui.button("+ 추가").clicked() {
-                let iface = self.adapters.iter().find(|a| a.up).map(|a| a.name.clone()).unwrap_or_default();
-                self.editor = Some(Editor {
-                    index: None,
-                    profile: Profile { interface: iface, mask: "255.255.255.0".into(), ..Default::default() },
-                    errors: Vec::new(),
-                });
+    fn apply_done(&self, name: &str, res: Result<usize, String>) {
+        self.st.busy.set(false);
+        self.update_buttons();
+        let _ = self.refresh_adapters();
+        match res {
+            Ok(0) => self.set_status(&format!("\"{name}\" 적용 완료")),
+            Ok(n) => self.set_status(&format!("\"{name}\" 적용 완료 (임시 라우트 {n}개 추가, 재부팅 시 사라짐)")),
+            Err(e) => {
+                self.set_status(&format!("\"{name}\" 적용 실패"));
+                self.error_box("적용 실패", &format!("\"{name}\" 적용 실패\n\n{e}"));
             }
-        });
-        if self.config.profiles.is_empty() {
-            ui.weak("저장된 프로필이 없습니다. [추가]를 눌러 만드세요.");
-        }
-        let busy = self.applying.is_some();
-        let mut apply_idx = None;
-        let mut edit_idx = None;
-        let mut delete_idx = None;
-        egui::ScrollArea::vertical().id_salt("profiles").auto_shrink([false, false]).show(ui, |ui| {
-            for (i, p) in self.config.profiles.iter().enumerate() {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(!busy, egui::Button::new("▶ 적용").min_size([64.0, 32.0].into())).clicked() {
-                            apply_idx = Some(i);
-                        }
-                        ui.vertical(|ui| {
-                            ui.strong(format!("{}  [{}]", p.name, p.interface));
-                            ui.label(p.summary());
-                            if !p.routes.is_empty() {
-                                let list = p.routes.iter().map(Route::label).collect::<Vec<_>>().join("\n");
-                                ui.weak(format!("임시 라우트 {}개", p.routes.len())).on_hover_text(list);
-                            }
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("삭제").clicked() {
-                                delete_idx = Some(i);
-                            }
-                            if ui.button("편집").clicked() {
-                                edit_idx = Some(i);
-                            }
-                        });
-                    });
-                });
-            }
-        });
-        if let Some(i) = apply_idx {
-            let ctx = ui.ctx().clone();
-            self.apply(i, &ctx);
-        }
-        if let Some(i) = edit_idx {
-            self.editor = Some(Editor { index: Some(i), profile: self.config.profiles[i].clone(), errors: Vec::new() });
-        }
-        if let Some(i) = delete_idx {
-            self.confirm_delete = Some(i);
         }
     }
 
-    fn editor_window(&mut self, ctx: &egui::Context) {
-        let Some(mut ed) = self.editor.take() else { return };
-        let mut keep = true;
-        let mut save = false;
-        let title = if ed.index.is_some() { "프로필 편집" } else { "새 프로필" };
-        let max_h = ctx.content_rect().height() - 80.0;
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .min_width(560.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(max_h.max(200.0)).show(ui, |ui| {
-                    Self::editor_body(ui, &mut ed.profile, &self.adapters);
-                });
-                if !ed.profile.interface.is_empty() && !self.adapters.iter().any(|a| a.name == ed.profile.interface) {
-                    ui.colored_label(ORANGE, "주의: 이 PC에 없는 인터페이스입니다.");
-                }
-                for e in &ed.errors {
-                    ui.colored_label(RED, e);
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("저장").clicked() {
-                        save = true;
-                    }
-                    if ui.button("취소").clicked() {
-                        keep = false;
-                    }
-                });
-            });
-        if save {
-            ed.errors = ed.profile.validate();
-            if ed.errors.is_empty() {
-                let p = ed.profile.trimmed();
-                match ed.index {
-                    Some(i) => self.config.profiles[i] = p,
-                    None => self.config.profiles.push(p),
-                }
-                self.save();
-                keep = false;
+    fn events(&self) {
+        let me = self.clone();
+        self.wnd.on().wm_create(move |_| {
+            // 실행한 모니터 가운데에, 그 모니터 배율에 맞는 크기로 배치
+            let dpi = scale::place_on_launch_monitor(me.wnd.hwnd(), W, H);
+            me.apply_dpi(dpi);
+            me.refresh_adapters()?;
+            me.refresh_profiles(None)?;
+            me.set_status("준비됨");
+            Ok(0)
+        });
+
+        let me = self.clone();
+        self.wnd.on().wm(co::WM::DPICHANGED, move |p| {
+            scale::apply_suggested_rect(me.wnd.hwnd(), &p);
+            me.apply_dpi(scale::dpi_from_wparam(&p));
+            Ok(0)
+        });
+
+        let me = self.clone();
+        self.wnd.on().wm_size(move |_| {
+            me.layout();
+            Ok(())
+        });
+
+        let me = self.clone();
+        self.wnd.on().wm_get_min_max_info(move |p| {
+            let dpi = me.dpi();
+            p.info.ptMinTrackSize = w::POINT::with(sc(MIN_W, dpi), sc(MIN_H, dpi));
+            Ok(())
+        });
+
+        let me = self.clone();
+        self.btn_refresh.on().bn_clicked(move || {
+            me.refresh_adapters()?;
+            me.set_status("어댑터 상태를 새로 읽었습니다");
+            Ok(())
+        });
+
+        let me = self.clone();
+        self.chk_all_adapters.on().bn_clicked(move || me.render_adapters());
+
+        let me = self.clone();
+        self.btn_add.on().bn_clicked(move || me.open_editor(None));
+
+        let me = self.clone();
+        self.btn_edit.on().bn_clicked(move || me.open_editor(me.selected_profile()));
+
+        let me = self.clone();
+        self.btn_delete.on().bn_clicked(move || me.delete_selected());
+
+        let me = self.clone();
+        self.btn_apply.on().bn_clicked(move || me.apply_selected());
+
+        let me = self.clone();
+        self.lv_profiles.on().lvn_item_changed(move |_| {
+            me.update_buttons();
+            Ok(())
+        });
+
+        let me = self.clone();
+        // 더블클릭 = 바로 적용(편집은 [편집] 버튼)
+        self.lv_profiles.on().nm_dbl_clk(move |p| {
+            if p.iItem >= 0 {
+                me.apply_selected()?;
             }
-        }
-        if keep {
-            self.editor = Some(ed);
-        }
-    }
-
-    fn editor_body(ui: &mut egui::Ui, p: &mut Profile, adapters: &[AdapterInfo]) {
-        egui::Grid::new("editor_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label("이름");
-            ui.text_edit_singleline(&mut p.name);
-            ui.end_row();
-
-            ui.label("인터페이스");
-            egui::ComboBox::from_id_salt("iface")
-                .width(220.0)
-                .selected_text(if p.interface.is_empty() { "(선택)".to_string() } else { p.interface.clone() })
-                .show_ui(ui, |ui| {
-                    for a in adapters {
-                        let label = if a.up { a.name.clone() } else { format!("{} (끊김)", a.name) };
-                        ui.selectable_value(&mut p.interface, a.name.clone(), label).on_hover_text(&a.description);
-                    }
-                });
-            ui.end_row();
-
-            ui.label("방식");
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut p.dhcp, false, "고정 IP");
-                ui.radio_value(&mut p.dhcp, true, "DHCP (자동)");
-            });
-            ui.end_row();
-
-            let enabled = !p.dhcp;
-            for (label, field, hint) in [
-                ("IP 주소", &mut p.ip, "예: 192.168.0.50"),
-                ("서브넷 마스크", &mut p.mask, "예: 255.255.255.0"),
-                ("게이트웨이", &mut p.gateway, "비워둘 수 있음"),
-                ("기본 DNS", &mut p.dns1, "비워둘 수 있음"),
-                ("보조 DNS", &mut p.dns2, "비워둘 수 있음"),
-            ] {
-                ui.add_enabled(enabled, egui::Label::new(label));
-                ui.add_enabled(enabled, egui::TextEdit::singleline(field).hint_text(hint));
-                ui.end_row();
-            }
+            Ok(())
         });
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.strong("임시 라우트");
-            ui.weak("(프로필 적용 시 추가, 재부팅하면 사라짐)");
-        });
-        let mut remove = None;
-        if !p.routes.is_empty() {
-            egui::Grid::new("route_grid").num_columns(5).spacing([6.0, 6.0]).min_col_width(40.0).show(ui, |ui| {
-                ui.weak("대상 네트워크");
-                ui.weak("서브넷 마스크");
-                ui.weak("게이트웨이");
-                ui.weak("메트릭");
-                ui.label("");
-                ui.end_row();
-                for (i, r) in p.routes.iter_mut().enumerate() {
-                    let h = ui.spacing().interact_size.y;
-                    ui.add_sized([130.0, h], egui::TextEdit::singleline(&mut r.dest).hint_text("10.0.0.0"));
-                    ui.add_sized([130.0, h], egui::TextEdit::singleline(&mut r.mask).hint_text("255.0.0.0"));
-                    ui.add_sized([130.0, h], egui::TextEdit::singleline(&mut r.gateway).hint_text("비우면 on-link"));
-                    ui.add_sized([56.0, h], egui::TextEdit::singleline(&mut r.metric).hint_text("자동"));
-                    if ui.button("×").on_hover_text("이 라우트 삭제").clicked() {
-                        remove = Some(i);
-                    }
-                    ui.end_row();
-                }
-            });
-        }
-        if let Some(i) = remove {
-            p.routes.remove(i);
-        }
-        if ui.button("+ 라우트 추가").clicked() {
-            let gw = if p.dhcp { String::new() } else { p.gateway.clone() };
-            p.routes.push(Route { mask: "255.255.255.0".into(), gateway: gw, ..Default::default() });
-        }
-    }
-
-    fn delete_window(&mut self, ctx: &egui::Context) {
-        let Some(i) = self.confirm_delete else { return };
-        let name = self.config.profiles.get(i).map(|p| p.name.clone()).unwrap_or_default();
-        egui::Window::new("삭제 확인")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(format!("\"{name}\" 프로필을 삭제할까요?"));
-                ui.horizontal(|ui| {
-                    if ui.button("삭제").clicked() {
-                        self.config.profiles.remove(i);
-                        self.save();
-                        self.confirm_delete = None;
-                    }
-                    if ui.button("취소").clicked() {
-                        self.confirm_delete = None;
-                    }
-                });
-            });
-    }
-}
-
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.poll_apply();
-        let modal = self.editor.is_some() || self.confirm_delete.is_some();
-
-        egui::Panel::bottom("status").resizable(false).show(ui, |ui| {
-            ui.add_space(4.0);
-            match &self.status {
-                Status::None => {
-                    ui.weak("준비됨");
-                }
-                Status::Info(s) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(s);
-                    });
-                }
-                Status::Ok(s) => {
-                    ui.colored_label(GREEN, format!("완료: {s}"));
-                }
-                Status::Err(s) => {
-                    ui.colored_label(RED, format!("오류: {s}"));
-                }
-            }
-            ui.add_space(4.0);
-        });
-
-        egui::Panel::top("adapters").resizable(false).show(ui, |ui| {
-            ui.add_enabled_ui(!modal, |ui| self.adapters_panel(ui));
-            ui.add_space(6.0);
-        });
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_enabled_ui(!modal, |ui| self.profiles_panel(ui));
-        });
-
-        self.editor_window(&ctx);
-        self.delete_window(&ctx);
     }
 }

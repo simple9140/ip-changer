@@ -72,8 +72,56 @@ fn decode(bytes: &[u8]) -> String {
     }
 }
 
+/// 표시 순서로 정렬·필터:
+/// 1) 마지막으로 선택한 인터페이스, 2) `pinned`(예: 편집 중인 프로필의 인터페이스), 3) 연결된 인터페이스,
+/// 4) `show_all`일 때만 나머지(끊김·가상). 연결된 게 하나도 없으면 전부 보여준다.
+pub fn ordered<'a>(adapters: &'a [AdapterInfo], last: &str, pinned: &str, show_all: bool) -> Vec<&'a AdapterInfo> {
+    let rank = |a: &AdapterInfo| -> u8 {
+        if !last.is_empty() && a.name == last {
+            0
+        } else if !pinned.is_empty() && a.name == pinned {
+            1
+        } else if a.up {
+            2
+        } else {
+            3
+        }
+    };
+    let any_selectable = adapters.iter().any(|a| rank(a) < 3);
+    let mut list: Vec<&AdapterInfo> = adapters
+        .iter()
+        .filter(|a| show_all || !any_selectable || rank(a) < 3)
+        .collect();
+    list.sort_by_key(|a| rank(a)); // stable: 같은 그룹은 기존(이름) 순서 유지
+    list
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn ad(name: &str, up: bool) -> AdapterInfo {
+        AdapterInfo { name: name.into(), description: String::new(), up, ipv4: vec![], gateways: vec![], dns: vec![] }
+    }
+
+    #[test]
+    fn ordering_and_filter() {
+        let list = vec![ad("eth0", true), ad("Bluetooth", false), ad("Wi-Fi", true), ad("이더넷 2", false)];
+        let names = |v: Vec<&AdapterInfo>| v.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        // 기본: 연결된 것만
+        assert_eq!(names(ordered(&list, "", "", false)), ["eth0", "Wi-Fi"]);
+        // 마지막 선택(끊겨 있어도) 맨 앞
+        assert_eq!(names(ordered(&list, "이더넷 2", "", false)), ["이더넷 2", "eth0", "Wi-Fi"]);
+        assert_eq!(names(ordered(&list, "Wi-Fi", "", false)), ["Wi-Fi", "eth0"]);
+        // 편집 중인 프로필 인터페이스도 포함
+        assert_eq!(names(ordered(&list, "Wi-Fi", "Bluetooth", false)), ["Wi-Fi", "Bluetooth", "eth0"]);
+        // 모두 표시
+        assert_eq!(names(ordered(&list, "Wi-Fi", "", true)), ["Wi-Fi", "eth0", "Bluetooth", "이더넷 2"]);
+        // 연결된 게 없으면 전부
+        let down = vec![ad("a", false), ad("b", false)];
+        assert_eq!(ordered(&down, "", "", false).len(), 2);
+    }
+
     #[test]
     fn adapters_listed() {
         let list = super::list_adapters().unwrap();

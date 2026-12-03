@@ -1,0 +1,28 @@
+#pragma code_page(65001)
+
+// 1번 아이콘: exe 파일 아이콘 + 창/작업 표시줄 아이콘(main.rs의 class_icon)
+1 ICON "icon.ico"
+
+// 파일 속성·작업 관리자에 표시되는 정보
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "041204B0"
+    BEGIN
+      VALUE "FileDescription", "IP 변경기"
+      VALUE "ProductName", "IP 변경기"
+      VALUE "FileVersion", "0.1.0"
+      VALUE "ProductVersion", "0.1.0"
+      VALUE "OriginalFilename", "ip-changer.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x412, 1200
+  END
+END

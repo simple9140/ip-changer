@@ -1,0 +1,456 @@
+use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    pub interface: String,
+    pub dhcp: bool,
+    pub ip: String,
+    pub mask: String,
+    pub gateway: String,
+    pub dns1: String,
+    pub dns2: String,
+    /// 임시 라우트(재부팅 시 사라짐, store=active)
+    pub routes: Vec<Route>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Route {
+    pub dest: String,
+    pub mask: String,
+    /// 비우면 on-link
+    pub gateway: String,
+    /// 비우면 자동
+    pub metric: String,
+}
+
+impl Route {
+    fn prefix(&self) -> String {
+        let len = self
+            .mask
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map(|m| u32::from(m).count_ones())
+            .unwrap_or(32);
+        format!("prefix={}/{len}", self.dest.trim())
+    }
+
+    fn base_args(&self, verb: &str, interface: &str) -> Vec<String> {
+        let mut v: Vec<String> = ["interface", "ipv4", verb, "route"].iter().map(|s| s.to_string()).collect();
+        v.push(self.prefix());
+        v.push(format!("interface={}", interface.trim()));
+        if !self.gateway.trim().is_empty() {
+            v.push(format!("nexthop={}", self.gateway.trim()));
+        }
+        v
+    }
+
+    /// 같은 라우트를 지우는 명령(이미 있으면 add가 실패하므로 먼저 실행, 오류 무시)
+    pub fn delete_cmd(&self, interface: &str) -> Vec<String> {
+        let mut v = self.base_args("delete", interface);
+        v.push("store=active".into());
+        v
+    }
+
+    pub fn add_cmd(&self, interface: &str) -> Vec<String> {
+        let mut v = self.base_args("add", interface);
+        if !self.metric.trim().is_empty() {
+            v.push(format!("metric={}", self.metric.trim()));
+        }
+        v.push("store=active".into());
+        v
+    }
+
+    pub fn label(&self) -> String {
+        let via = if self.gateway.trim().is_empty() { "on-link".to_string() } else { self.gateway.trim().to_string() };
+        format!("{}/{} → {}", self.dest.trim(), self.mask.trim(), via)
+    }
+
+    fn validate(&self, n: usize) -> Vec<String> {
+        let mut errs = Vec::new();
+        let tag = format!("라우트 {n}:");
+        let dest = parse_ip(&format!("{tag} 대상 네트워크"), &self.dest);
+        let mask = parse_ip(&format!("{tag} 서브넷 마스크"), &self.mask);
+        match (&dest, &mask) {
+            (Ok(d), Ok(m)) => {
+                if !is_valid_mask(*m) && u32::from(*m) != 0 {
+                    errs.push(format!("{tag} 서브넷 마스크 값이 올바르지 않습니다: {m}"));
+                } else if u32::from(*d) & u32::from(*m) != u32::from(*d) {
+                    let net = Ipv4Addr::from(u32::from(*d) & u32::from(*m));
+                    errs.push(format!("{tag} 대상 {d}는 마스크 {m}의 네트워크 주소가 아닙니다 (예: {net})"));
+                }
+            }
+            _ => {
+                if let Err(e) = dest { errs.push(e) }
+                if let Err(e) = mask { errs.push(e) }
+            }
+        }
+        if !self.gateway.trim().is_empty() {
+            if let Err(e) = parse_ip(&format!("{tag} 게이트웨이"), &self.gateway) {
+                errs.push(e);
+            }
+        }
+        if !self.metric.trim().is_empty() {
+            match self.metric.trim().parse::<u32>() {
+                Ok(m) if (1..=9999).contains(&m) => {}
+                _ => errs.push(format!("{tag} 메트릭은 1~9999 사이 숫자여야 합니다")),
+            }
+        }
+        errs
+    }
+
+    fn trimmed(&self) -> Route {
+        Route {
+            dest: self.dest.trim().into(),
+            mask: self.mask.trim().into(),
+            gateway: self.gateway.trim().into(),
+            metric: self.metric.trim().into(),
+        }
+    }
+}
+
+/// 프로필 적용 계획
+#[derive(Debug, Default)]
+pub struct ApplyPlan {
+    /// 같은 인터페이스를 쓰는 다른 프로필의 임시 라우트 제거(오류 무시)
+    pub cleanup: Vec<Vec<String>>,
+    /// IP/DNS 설정(실패 시 중단)
+    pub main: Vec<Vec<String>>,
+    /// (삭제, 추가) 쌍. 삭제 오류는 무시, 추가는 재시도
+    pub routes: Vec<(Vec<String>, Vec<String>)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub profiles: Vec<Profile>,
+}
+
+/// exe와 같은 폴더의 profiles.toml
+pub fn config_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("profiles.toml")
+}
+
+impl Config {
+    pub fn load() -> Result<Self, String> {
+        let path = config_path();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("설정 파일을 읽을 수 없습니다 ({}): {e}", path.display()))?;
+        toml::from_str(&text)
+            .map_err(|e| format!("설정 파일 형식 오류 ({}): {e}", path.display()))
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = config_path();
+        let text = toml::to_string_pretty(self).map_err(|e| format!("설정 직렬화 실패: {e}"))?;
+        std::fs::write(&path, text)
+            .map_err(|e| format!("설정 파일을 저장할 수 없습니다 ({}): {e}", path.display()))
+    }
+}
+
+fn parse_ip(label: &str, s: &str) -> Result<Ipv4Addr, String> {
+    s.trim()
+        .parse::<Ipv4Addr>()
+        .map_err(|_| format!("{label} 형식이 올바르지 않습니다: \"{}\"", s.trim()))
+}
+
+fn is_valid_mask(m: Ipv4Addr) -> bool {
+    let v = u32::from(m);
+    let inv = !v;
+    v != 0 && (inv & inv.wrapping_add(1)) == 0
+}
+
+impl Profile {
+    /// 저장 전 입력 검증. 오류 메시지 목록을 돌려줌(비어 있으면 통과).
+    pub fn validate(&self) -> Vec<String> {
+        let mut errs = Vec::new();
+        if self.name.trim().is_empty() {
+            errs.push("프로필 이름을 입력하세요.".into());
+        }
+        if self.interface.trim().is_empty() {
+            errs.push("인터페이스를 선택하세요.".into());
+        }
+        for (i, r) in self.routes.iter().enumerate() {
+            errs.extend(r.validate(i + 1));
+        }
+        if self.dhcp {
+            return errs;
+        }
+        if let Err(e) = parse_ip("IP 주소", &self.ip) {
+            errs.push(e);
+        }
+        match parse_ip("서브넷 마스크", &self.mask) {
+            Ok(m) if !is_valid_mask(m) => {
+                errs.push(format!("서브넷 마스크 값이 올바르지 않습니다: {m}"))
+            }
+            Err(e) => errs.push(e),
+            _ => {}
+        }
+        if !self.gateway.trim().is_empty() {
+            if let Err(e) = parse_ip("게이트웨이", &self.gateway) {
+                errs.push(e);
+            }
+        }
+        if !self.dns1.trim().is_empty() {
+            if let Err(e) = parse_ip("기본 DNS", &self.dns1) {
+                errs.push(e);
+            }
+        }
+        if !self.dns2.trim().is_empty() {
+            if self.dns1.trim().is_empty() {
+                errs.push("보조 DNS만 입력할 수는 없습니다. 기본 DNS를 먼저 입력하세요.".into());
+            } else if let Err(e) = parse_ip("보조 DNS", &self.dns2) {
+                errs.push(e);
+            }
+        }
+        errs
+    }
+
+    /// 프로필을 적용할 netsh 명령(인자 목록) 생성
+    pub fn netsh_commands(&self) -> Vec<Vec<String>> {
+        let name = format!("name={}", self.interface.trim());
+        let s = |x: &str| x.to_string();
+        if self.dhcp {
+            return vec![
+                vec![s("interface"), s("ipv4"), s("set"), s("address"), name.clone(), s("source=dhcp")],
+                vec![s("interface"), s("ipv4"), s("set"), s("dnsservers"), name, s("source=dhcp")],
+            ];
+        }
+        let gw = if self.gateway.trim().is_empty() {
+            "none".to_string()
+        } else {
+            self.gateway.trim().to_string()
+        };
+        let mut cmds = vec![vec![
+            s("interface"),
+            s("ipv4"),
+            s("set"),
+            s("address"),
+            name.clone(),
+            s("source=static"),
+            format!("address={}", self.ip.trim()),
+            format!("mask={}", self.mask.trim()),
+            format!("gateway={gw}"),
+        ]];
+        if self.dns1.trim().is_empty() {
+            cmds.push(vec![
+                s("interface"), s("ipv4"), s("set"), s("dnsservers"), name.clone(),
+                s("source=static"), s("address=none"), s("validate=no"),
+            ]);
+        } else {
+            cmds.push(vec![
+                s("interface"), s("ipv4"), s("set"), s("dnsservers"), name.clone(),
+                s("source=static"), format!("address={}", self.dns1.trim()),
+                s("register=primary"), s("validate=no"),
+            ]);
+            if !self.dns2.trim().is_empty() {
+                cmds.push(vec![
+                    s("interface"), s("ipv4"), s("add"), s("dnsservers"), name,
+                    format!("address={}", self.dns2.trim()), s("index=2"), s("validate=no"),
+                ]);
+            }
+        }
+        cmds
+    }
+
+    /// 공백 정리한 복사본
+    pub fn trimmed(&self) -> Profile {
+        let t = |s: &String| s.trim().to_string();
+        Profile {
+            name: t(&self.name),
+            interface: t(&self.interface),
+            dhcp: self.dhcp,
+            ip: t(&self.ip),
+            mask: t(&self.mask),
+            gateway: t(&self.gateway),
+            dns1: t(&self.dns1),
+            dns2: t(&self.dns2),
+            routes: self.routes.iter().map(Route::trimmed).collect(),
+        }
+    }
+
+    /// 이 프로필을 적용하는 전체 계획. `others`는 저장된 전체 프로필(자기 자신 포함 가능).
+    pub fn apply_plan(&self, others: &[Profile]) -> ApplyPlan {
+        let iface = self.interface.trim();
+        let mut cleanup = Vec::new();
+        for o in others {
+            if o.interface.trim() != iface {
+                continue;
+            }
+            for r in &o.routes {
+                // 이번 프로필에도 같은 라우트가 있으면 아래에서 다시 처리하므로 건너뜀
+                if self.routes.iter().any(|x| x.trimmed() == r.trimmed()) {
+                    continue;
+                }
+                let cmd = r.delete_cmd(iface);
+                if !cleanup.contains(&cmd) {
+                    cleanup.push(cmd);
+                }
+            }
+        }
+        ApplyPlan {
+            cleanup,
+            main: self.netsh_commands(),
+            routes: self.routes.iter().map(|r| (r.delete_cmd(iface), r.add_cmd(iface))).collect(),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        if self.dhcp {
+            "DHCP (자동)".into()
+        } else {
+            let mut s = format!("{} / {}", self.ip.trim(), self.mask.trim());
+            if !self.gateway.trim().is_empty() {
+                s += &format!("  GW {}", self.gateway.trim());
+            }
+            if !self.dns1.trim().is_empty() {
+                s += &format!("  DNS {}", self.dns1.trim());
+                if !self.dns2.trim().is_empty() {
+                    s += &format!(", {}", self.dns2.trim());
+                }
+            }
+            s
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn static_profile() -> Profile {
+        Profile {
+            name: "회사".into(),
+            interface: "이더넷 2".into(),
+            dhcp: false,
+            ip: "192.168.0.50".into(),
+            mask: "255.255.255.0".into(),
+            gateway: "192.168.0.1".into(),
+            dns1: "8.8.8.8".into(),
+            dns2: "1.1.1.1".into(),
+            routes: vec![Route {
+                dest: "10.10.0.0".into(),
+                mask: "255.255.0.0".into(),
+                gateway: "192.168.0.254".into(),
+                metric: "10".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn route_commands() {
+        let p = static_profile();
+        let r = &p.routes[0];
+        assert_eq!(
+            r.add_cmd(&p.interface).join(" "),
+            "interface ipv4 add route prefix=10.10.0.0/16 interface=이더넷 2 nexthop=192.168.0.254 metric=10 store=active"
+        );
+        assert_eq!(
+            r.delete_cmd(&p.interface).join(" "),
+            "interface ipv4 delete route prefix=10.10.0.0/16 interface=이더넷 2 nexthop=192.168.0.254 store=active"
+        );
+        let onlink = Route { dest: "172.16.5.0".into(), mask: "255.255.255.0".into(), ..Default::default() };
+        assert_eq!(
+            onlink.add_cmd("eth0").join(" "),
+            "interface ipv4 add route prefix=172.16.5.0/24 interface=eth0 store=active"
+        );
+    }
+
+    #[test]
+    fn route_validation() {
+        let mut p = static_profile();
+        p.routes.push(Route { dest: "10.1.2.3".into(), mask: "255.255.0.0".into(), ..Default::default() });
+        p.routes.push(Route { dest: "10.2.0.0".into(), mask: "255.255.0.0".into(), metric: "0".into(), ..Default::default() });
+        let errs = p.validate();
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert!(errs[0].contains("10.1.0.0"));
+    }
+
+    #[test]
+    fn plan_cleans_other_profiles_routes() {
+        let a = static_profile();
+        let mut b = static_profile();
+        b.name = "다른".into();
+        b.routes = vec![
+            Route { dest: "10.20.0.0".into(), mask: "255.255.0.0".into(), gateway: "192.168.0.254".into(), ..Default::default() },
+            a.routes[0].clone(),
+        ];
+        let mut c = static_profile();
+        c.interface = "Wi-Fi".into();
+        c.routes[0].dest = "10.30.0.0".into();
+        let plan = a.apply_plan(&[a.clone(), b, c]);
+        // b의 10.20(같은 인터페이스)만 정리, a와 겹치는 라우트·다른 인터페이스(c)는 제외
+        assert_eq!(plan.cleanup.len(), 1);
+        assert!(plan.cleanup[0].join(" ").contains("prefix=10.20.0.0/16"));
+        assert_eq!(plan.main.len(), 3);
+        assert_eq!(plan.routes.len(), 1);
+    }
+
+    #[test]
+    fn static_commands() {
+        let c = static_profile().netsh_commands();
+        assert_eq!(c.len(), 3);
+        assert_eq!(
+            c[0].join(" "),
+            "interface ipv4 set address name=이더넷 2 source=static address=192.168.0.50 mask=255.255.255.0 gateway=192.168.0.1"
+        );
+        assert_eq!(
+            c[1].join(" "),
+            "interface ipv4 set dnsservers name=이더넷 2 source=static address=8.8.8.8 register=primary validate=no"
+        );
+        assert_eq!(
+            c[2].join(" "),
+            "interface ipv4 add dnsservers name=이더넷 2 address=1.1.1.1 index=2 validate=no"
+        );
+    }
+
+    #[test]
+    fn static_without_gateway_and_dns() {
+        let mut p = static_profile();
+        p.gateway.clear();
+        p.dns1.clear();
+        p.dns2.clear();
+        let c = p.netsh_commands();
+        assert_eq!(c.len(), 2);
+        assert!(c[0].contains(&"gateway=none".to_string()));
+        assert!(c[1].contains(&"address=none".to_string()));
+    }
+
+    #[test]
+    fn dhcp_commands() {
+        let p = Profile { name: "집".into(), interface: "Wi-Fi".into(), dhcp: true, ..Default::default() };
+        let c = p.netsh_commands();
+        assert_eq!(c[0].join(" "), "interface ipv4 set address name=Wi-Fi source=dhcp");
+        assert_eq!(c[1].join(" "), "interface ipv4 set dnsservers name=Wi-Fi source=dhcp");
+        assert!(p.validate().is_empty());
+    }
+
+    #[test]
+    fn validation() {
+        assert!(static_profile().validate().is_empty());
+        let mut p = static_profile();
+        p.ip = "192.168.0.300".into();
+        p.mask = "255.0.255.0".into();
+        p.dns1.clear();
+        assert_eq!(p.validate().len(), 3);
+    }
+
+    #[test]
+    fn toml_roundtrip() {
+        let cfg = Config { profiles: vec![static_profile()] };
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.profiles[0], cfg.profiles[0]);
+    }
+}

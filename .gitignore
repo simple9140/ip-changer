@@ -1,2 +1,5 @@
 /target
 /target-noadmin
+/*.exe
+profiles.toml
+profiles.toml.bak*

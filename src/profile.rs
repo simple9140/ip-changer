@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -125,12 +125,22 @@ pub struct ApplyPlan {
     pub routes: Vec<(Vec<String>, Vec<String>)>,
 }
 
+/// 실제로 적용한 임시 라우트 기록. 프로필을 삭제·수정한 뒤에도 정리할 수 있게 따로 남긴다.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppliedRoute {
+    pub interface: String,
+    pub route: Route,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// 마지막으로 선택(저장·적용)한 인터페이스. 목록 맨 앞에 보여주고 새 프로필 기본값으로 씀.
     /// (TOML에서 테이블 배열보다 앞에 와야 하므로 profiles보다 먼저 선언)
     pub last_interface: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub applied_routes: Vec<AppliedRoute>,
     pub profiles: Vec<Profile>,
 }
 
@@ -143,7 +153,32 @@ pub fn config_path() -> PathBuf {
         .join("profiles.toml")
 }
 
+/// 읽지 못한 설정 파일을 덮어쓰지 않도록 `profiles.toml.bak`(있으면 `.bak2`, `.bak3`…)으로 옮긴다.
+/// 원본이 없으면 None.
+pub fn set_aside(path: &Path) -> Result<Option<PathBuf>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let candidate = |n: u32| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(if n == 1 { ".bak".to_string() } else { format!(".bak{n}") });
+        PathBuf::from(name)
+    };
+    let backup = (1..).map(candidate).find(|p| !p.exists()).unwrap();
+    std::fs::rename(path, &backup)
+        .map_err(|e| format!("기존 설정 파일을 보관할 수 없어 저장하지 않았습니다 ({}): {e}", path.display()))?;
+    Ok(Some(backup))
+}
+
 impl Config {
+    /// 프로필 적용 직전에 호출: 이 인터페이스의 라우트 기록을 이번에 추가할 것으로 교체
+    pub fn record_applied(&mut self, p: &Profile) {
+        let iface = p.interface.trim();
+        self.applied_routes.retain(|a| a.interface != iface);
+        self.applied_routes
+            .extend(p.routes.iter().map(|r| AppliedRoute { interface: iface.to_string(), route: r.trimmed() }));
+    }
+
     pub fn load() -> Result<Self, String> {
         let path = config_path();
         if !path.exists() {
@@ -288,23 +323,21 @@ impl Profile {
         }
     }
 
-    /// 이 프로필을 적용하는 전체 계획. `others`는 저장된 전체 프로필(자기 자신 포함 가능).
-    pub fn apply_plan(&self, others: &[Profile]) -> ApplyPlan {
+    /// 이 프로필을 적용하는 전체 계획. `others`는 저장된 전체 프로필(자기 자신 포함 가능),
+    /// `applied`는 이전에 실제로 적용한 라우트 기록(삭제·수정된 프로필의 라우트 정리용).
+    pub fn apply_plan(&self, others: &[Profile], applied: &[AppliedRoute]) -> ApplyPlan {
         let iface = self.interface.trim();
         let mut cleanup = Vec::new();
-        for o in others {
-            if o.interface.trim() != iface {
+        let saved = others.iter().filter(|o| o.interface.trim() == iface).flat_map(|o| &o.routes);
+        let recorded = applied.iter().filter(|a| a.interface.trim() == iface).map(|a| &a.route);
+        for r in saved.chain(recorded) {
+            // 이번 프로필에도 같은 라우트가 있으면 아래에서 다시 처리하므로 건너뜀
+            if self.routes.iter().any(|x| x.trimmed() == r.trimmed()) {
                 continue;
             }
-            for r in &o.routes {
-                // 이번 프로필에도 같은 라우트가 있으면 아래에서 다시 처리하므로 건너뜀
-                if self.routes.iter().any(|x| x.trimmed() == r.trimmed()) {
-                    continue;
-                }
-                let cmd = r.delete_cmd(iface);
-                if !cleanup.contains(&cmd) {
-                    cleanup.push(cmd);
-                }
+            let cmd = r.delete_cmd(iface);
+            if !cleanup.contains(&cmd) {
+                cleanup.push(cmd);
             }
         }
         ApplyPlan {
@@ -397,12 +430,53 @@ mod tests {
         let mut c = static_profile();
         c.interface = "Wi-Fi".into();
         c.routes[0].dest = "10.30.0.0".into();
-        let plan = a.apply_plan(&[a.clone(), b, c]);
+        let plan = a.apply_plan(&[a.clone(), b, c], &[]);
         // b의 10.20(같은 인터페이스)만 정리, a와 겹치는 라우트·다른 인터페이스(c)는 제외
         assert_eq!(plan.cleanup.len(), 1);
         assert!(plan.cleanup[0].join(" ").contains("prefix=10.20.0.0/16"));
         assert_eq!(plan.main.len(), 3);
         assert_eq!(plan.routes.len(), 1);
+    }
+
+    #[test]
+    fn plan_cleans_routes_of_deleted_or_edited_profile() {
+        let old = static_profile();
+        let mut cfg = Config { profiles: vec![old.clone()], ..Default::default() };
+        cfg.record_applied(&old);
+        // 라우트를 지우도록 수정한 뒤 다시 적용
+        let mut edited = old.clone();
+        edited.routes.clear();
+        cfg.profiles[0] = edited.clone();
+        let plan = edited.apply_plan(&cfg.profiles, &cfg.applied_routes);
+        assert_eq!(plan.cleanup, [old.routes[0].delete_cmd("이더넷 2")]);
+        // 프로필을 삭제하고 다른 프로필을 적용해도 정리됨, 다른 인터페이스는 건드리지 않음
+        let dhcp = Profile { interface: "이더넷 2".into(), dhcp: true, ..Default::default() };
+        let wifi = Profile { interface: "Wi-Fi".into(), dhcp: true, ..Default::default() };
+        assert_eq!(dhcp.apply_plan(&[], &cfg.applied_routes).cleanup.len(), 1);
+        assert!(wifi.apply_plan(&[], &cfg.applied_routes).cleanup.is_empty());
+        // 다시 적용해도 기록이 쌓이지 않고, 라우트 없는 프로필을 적용하면 비워짐
+        cfg.record_applied(&old);
+        assert_eq!(cfg.applied_routes.len(), 1);
+        cfg.record_applied(&wifi);
+        assert_eq!(cfg.applied_routes.len(), 1);
+        cfg.record_applied(&dhcp);
+        assert!(cfg.applied_routes.is_empty());
+    }
+
+    #[test]
+    fn set_aside_keeps_every_backup() {
+        let dir = std::env::temp_dir().join(format!("ip-changer-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.toml");
+        assert_eq!(set_aside(&path).unwrap(), None);
+        for (text, name) in [("첫째", "profiles.toml.bak"), ("둘째", "profiles.toml.bak2")] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(set_aside(&path).unwrap(), Some(dir.join(name)));
+            assert!(!path.exists());
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("profiles.toml.bak")).unwrap(), "첫째");
+        assert_eq!(std::fs::read_to_string(dir.join("profiles.toml.bak2")).unwrap(), "둘째");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -475,6 +549,7 @@ dhcp = true
 "#;
         let cfg = Config::parse(old).unwrap();
         assert_eq!(cfg.profiles.len(), 2);
+        assert!(cfg.applied_routes.is_empty());
         // BOM이 붙은 파일도 읽힘
         let with_bom = format!("\u{feff}{old}");
         assert_eq!(Config::parse(&with_bom).unwrap().profiles.len(), 2);
@@ -485,10 +560,13 @@ dhcp = true
 
     #[test]
     fn toml_roundtrip() {
-        let cfg = Config { last_interface: "이더넷 2".into(), profiles: vec![static_profile()] };
+        let mut cfg =
+            Config { last_interface: "이더넷 2".into(), profiles: vec![static_profile()], ..Default::default() };
+        cfg.record_applied(&static_profile());
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.profiles[0], cfg.profiles[0]);
         assert_eq!(back.last_interface, "이더넷 2");
+        assert_eq!(back.applied_routes, cfg.applied_routes);
     }
 }

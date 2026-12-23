@@ -6,11 +6,15 @@ mod popup;
 mod scale;
 
 use ip_changer::net::{self, AdapterInfo};
-use ip_changer::profile::{Config, Profile};
+use ip_changer::profile::{self, Config, Profile};
 use scale::{place, place_px, sc, FontCache};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use winsafe::{self as w, co, gui, prelude::*};
+
+const TITLE: &str = concat!("IP 변경기 v", env!("CARGO_PKG_VERSION"));
+/// 어댑터 상태 자동 확인 주기
+const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 const W: i32 = 760; // 시작 클라이언트 크기(96 DPI 기준)
 const H: i32 = 560;
@@ -30,6 +34,8 @@ struct State {
     config: RefCell<Config>,
     adapters: RefCell<Vec<AdapterInfo>>,
     busy: Cell<bool>,
+    /// 설정 파일을 읽지 못함: 처음 저장할 때 원본을 백업해야 함
+    load_failed: Cell<bool>,
     fonts: FontCache,
 }
 
@@ -84,7 +90,7 @@ fn label(wnd: &gui::WindowMain, text: &str) -> gui::Label {
 impl MainWindow {
     fn new() -> Self {
         let wnd = gui::WindowMain::new(gui::WindowMainOpts {
-            title: "IP 변경기",
+            title: TITLE,
             class_icon: gui::Icon::Id(1), // assets/app.rc의 1번 아이콘
             size: gui::dpi(W, H),
             style: co::WS::CAPTION
@@ -121,10 +127,12 @@ impl MainWindow {
                 config: RefCell::new(config),
                 adapters: RefCell::new(Vec::new()),
                 busy: Cell::new(false),
+                load_failed: Cell::new(load_err.is_some()),
                 fonts: FontCache::default(),
             }),
         };
         if let Some(e) = load_err {
+            let e = format!("{e}\n\n원본 파일은 그대로 있습니다. 새로 저장하면 원본은 .bak 파일로 보관합니다.");
             // 창이 뜬 뒤 알림
             let app2 = app.clone();
             app.wnd.on().wm_activate_app(move |p| {
@@ -218,8 +226,31 @@ impl MainWindow {
                 return Ok(());
             }
         };
+        self.update_adapters(list)
+    }
+
+    /// 내용이 달라졌을 때만 목록을 다시 그림
+    fn update_adapters(&self, list: Vec<AdapterInfo>) -> w::AnyResult<()> {
+        if *self.st.adapters.borrow() == list {
+            return Ok(());
+        }
         *self.st.adapters.borrow_mut() = list;
         self.render_adapters()
+    }
+
+    /// 네트워크 상태가 바뀌면 자동으로 목록 갱신
+    fn start_watch(&self) {
+        let wnd = self.wnd.clone();
+        std::thread::spawn(move || {
+            net::watch(WATCH_INTERVAL, |list| {
+                wnd.run_ui_thread(move || {
+                    MAIN.with(|m| match m.borrow().as_ref() {
+                        Some(app) => app.update_adapters(list),
+                        None => Ok(()),
+                    })
+                });
+            });
+        });
     }
 
     /// 어댑터 목록 표시: 마지막 선택 → 연결됨 → (체크 시) 나머지
@@ -227,10 +258,12 @@ impl MainWindow {
         let all = self.st.adapters.borrow();
         let last = self.st.config.borrow().last_interface.clone();
         let list = net::ordered(&all, &last, "", self.chk_all_adapters.is_checked());
+        // 자동 갱신 때 선택이 풀리지 않게 이름으로 기억
+        let selected = self.lv_adapters.items().iter_selected().next().map(|i| i.text(0));
         self.lv_adapters.set_redraw(false);
         self.lv_adapters.items().delete_all()?;
         for a in list {
-            self.lv_adapters.items().add(
+            let item = self.lv_adapters.items().add(
                 &[
                     a.name.as_str(),
                     if a.up { "연결됨" } else { "끊김" },
@@ -241,6 +274,9 @@ impl MainWindow {
                 None,
                 (),
             )?;
+            if selected.as_deref() == Some(a.name.as_str()) {
+                item.select(true)?;
+            }
         }
         self.lv_adapters.set_redraw(true);
         Ok(())
@@ -292,7 +328,24 @@ impl MainWindow {
     }
 
     fn save(&self) {
-        if let Err(e) = self.st.config.borrow().save() {
+        if self.st.load_failed.get() {
+            // 읽지 못한 원본을 덮어쓰지 않도록 먼저 보관. 실패하면 저장하지 않음
+            match profile::set_aside(&profile::config_path()) {
+                Ok(backup) => {
+                    self.st.load_failed.set(false);
+                    if let Some(b) = backup {
+                        let msg = format!("읽지 못한 기존 설정 파일을 보관했습니다.\n{}", b.display());
+                        popup::alert(self.wnd.hwnd(), "설정 파일 보관", &msg, popup::Kind::Warning);
+                    }
+                }
+                Err(e) => {
+                    self.error_box("저장 실패", &e);
+                    return;
+                }
+            }
+        }
+        let res = self.st.config.borrow().save();
+        if let Err(e) = res {
             self.error_box("저장 실패", &e);
         }
     }
@@ -358,7 +411,7 @@ impl MainWindow {
         let (p, plan) = {
             let cfg = self.st.config.borrow();
             let p = cfg.profiles[i].clone();
-            let plan = p.apply_plan(&cfg.profiles);
+            let plan = p.apply_plan(&cfg.profiles, &cfg.applied_routes);
             (p, plan)
         };
         self.refresh_adapters()?;
@@ -374,7 +427,14 @@ impl MainWindow {
             self.error_box("적용 실패", &errs.join("\n"));
             return Ok(());
         }
-        self.remember_interface(p.interface.trim());
+        // 적용 도중 종료돼도 다음에 정리할 수 있게 라우트를 먼저 기록
+        {
+            let mut cfg = self.st.config.borrow_mut();
+            cfg.last_interface = p.interface.trim().to_string();
+            cfg.record_applied(&p);
+        }
+        self.save();
+        self.render_adapters()?;
         self.st.busy.set(true);
         self.update_buttons();
         self.set_status(&format!("\"{}\" 적용 중...", p.name));
@@ -417,6 +477,7 @@ impl MainWindow {
             me.refresh_adapters()?;
             me.refresh_profiles(None)?;
             me.set_status("준비됨");
+            me.start_watch();
             Ok(0)
         });
 

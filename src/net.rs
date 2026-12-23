@@ -1,6 +1,7 @@
 use crate::profile::ApplyPlan;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use winsafe::{self as w, co};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -111,9 +112,44 @@ pub fn ordered<'a>(adapters: &'a [AdapterInfo], last: &str, pinned: &str, show_a
     list
 }
 
+/// 인터페이스가 이미 DHCP로 설정돼 있는지. netsh 오류 문구는 Windows 언어마다 달라서 설정값을 직접 읽는다.
+fn dhcp_enabled(iface: &str) -> bool {
+    let Ok(adapters) = ipconfig::get_adapters() else { return false };
+    let Some(a) = adapters.iter().find(|a| a.friendly_name() == iface) else { return false };
+    let key = format!(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{}", a.adapter_name());
+    matches!(
+        w::HKEY::LOCAL_MACHINE.RegGetValue(Some(&key), Some("EnableDHCP"), co::RRF::RT_REG_DWORD),
+        Ok(w::RegistryValue::Dword(1))
+    )
+}
+
+/// 주소를 DHCP로 바꾸는 명령이면 대상 인터페이스 이름
+fn dhcp_address_target(args: &[String]) -> Option<&str> {
+    if args.iter().any(|a| a == "address") && args.iter().any(|a| a == "source=dhcp") {
+        args.iter().find_map(|a| a.strip_prefix("name="))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dhcp_target_only_for_dhcp_address_command() {
+        use crate::profile::Profile;
+        let p = Profile { interface: "이더넷 2".into(), dhcp: true, ..Default::default() };
+        let c = p.netsh_commands();
+        assert_eq!(dhcp_address_target(&c[0]), Some("이더넷 2"));
+        assert_eq!(dhcp_address_target(&c[1]), None); // DNS 명령
+        let fixed = Profile { dhcp: false, ip: "10.0.0.2".into(), ..p };
+        assert!(fixed.netsh_commands().iter().all(|c| dhcp_address_target(c).is_none()));
+        for a in list_adapters().unwrap() {
+            println!("{} | dhcp={}", a.name, dhcp_enabled(&a.name));
+        }
+        assert!(!dhcp_enabled("없는 인터페이스"));
+    }
 
     fn ad(name: &str, up: bool) -> AdapterInfo {
         AdapterInfo { name: name.into(), description: String::new(), up, ipv4: vec![], gateways: vec![], dns: vec![] }
@@ -171,7 +207,12 @@ pub fn execute(plan: &ApplyPlan) -> Result<usize, String> {
     }
     // 2) IP/DNS
     for c in &plan.main {
-        netsh(c)?;
+        if let Err(e) = netsh(c) {
+            // 이미 DHCP면 netsh가 실패로 끝나지만 원하는 상태이므로 계속 진행
+            if !dhcp_address_target(c).is_some_and(dhcp_enabled) {
+                return Err(e);
+            }
+        }
     }
     // 3) 임시 라우트: 기존 것 삭제 후 추가. 주소 적용 직후(특히 DHCP)엔
     //    게이트웨이에 아직 닿지 않아 실패할 수 있으므로 최대 10초 재시도

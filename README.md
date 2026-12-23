@@ -51,7 +51,7 @@ cargo build --release
 
 ### 버전 관리
 
-- 버전은 `Cargo.toml`의 `version` 한 곳만 바꾸면 창 제목과 exe 파일 속성에 함께 반영됩니다.
+- 버전은 `Cargo.toml`의 `version` 한 곳만 바꾸면 창 오른쪽 아래와 exe 파일 속성에 함께 반영됩니다.
 - 변경 내용은 [CHANGELOG.md](CHANGELOG.md)에 적고, `v0.2.0` 같은 태그로 릴리스합니다.
 
 ### 구조

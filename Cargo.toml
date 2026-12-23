@@ -1,6 +1,6 @@
 [package]
 name = "ip-changer"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 
 [[bin]]
@@ -13,7 +13,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 ipconfig = "0.3"
 encoding_rs = "0.8"
-winsafe = { version = "0.0.29", features = ["gui"] }
+winsafe = { version = "0.0.29", features = ["gui", "advapi"] }
 
 [profile.release]
 opt-level = 3

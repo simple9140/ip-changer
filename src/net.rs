@@ -4,7 +4,7 @@ use std::process::Command;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AdapterInfo {
     pub name: String,
     pub description: String,
@@ -62,6 +62,21 @@ pub fn list_adapters() -> Result<Vec<AdapterInfo>, String> {
         .collect();
     list.sort_by(|a, b| b.up.cmp(&a.up).then(a.name.cmp(&b.name)));
     Ok(list)
+}
+
+/// 어댑터 상태를 `interval`마다 확인해서 달라졌을 때만 `on_change`를 부른다(끝나지 않음, 작업 스레드용).
+/// Windows에는 DNS 변경까지 알려주는 통지가 없어서 주기적으로 비교한다.
+pub fn watch(interval: std::time::Duration, on_change: impl Fn(Vec<AdapterInfo>)) {
+    let mut last: Option<Vec<AdapterInfo>> = None;
+    loop {
+        std::thread::sleep(interval);
+        // 일시적인 조회 실패는 무시하고 다음 주기에 다시 확인
+        let Ok(list) = list_adapters() else { continue };
+        if last.as_ref() != Some(&list) {
+            last = Some(list.clone());
+            on_change(list);
+        }
+    }
 }
 
 fn decode(bytes: &[u8]) -> String {

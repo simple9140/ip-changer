@@ -26,6 +26,8 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     // 링커는 프로젝트 폴더에서 실행됨. 절대 경로에 쉼표가 있으면 옵션 구문 오류(LNK1117)가 나므로 상대 경로 사용
     println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:app.manifest");
+    // 함께 쓰는 DLL은 System32에서만 찾는다. exe 옆에 놓인 가짜 IPHLPAPI.DLL 등이 관리자 권한으로 실행되는 것을 막음
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     // 화면 테스트용: IPCHANGER_NO_ADMIN=1 이면 관리자 권한 요구 생략
     if std::env::var("IPCHANGER_NO_ADMIN").is_ok() {
         println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:level='asInvoker'");

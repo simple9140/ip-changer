@@ -4,6 +4,7 @@
 mod editor;
 mod popup;
 mod scale;
+mod single;
 
 use ip_changer::net::{self, AdapterInfo};
 use ip_changer::profile::{self, Config, Profile};
@@ -35,6 +36,8 @@ struct State {
     config: RefCell<Config>,
     adapters: RefCell<Vec<AdapterInfo>>,
     busy: Cell<bool>,
+    /// 적용 중에 창을 닫으려 함: 적용이 끝나면 닫는다
+    close_after_apply: Cell<bool>,
     /// 설정 파일을 읽지 못함: 처음 저장할 때 원본을 백업해야 함
     load_failed: Cell<bool>,
     fonts: FontCache,
@@ -58,7 +61,15 @@ struct MainWindow {
 }
 
 fn main() {
-    let app = MainWindow::new();
+    // 같은 exe를 두 번 띄우면 서로의 profiles.toml을 덮어쓰므로 먼저 뜬 창을 보여 준다
+    let id = single::instance_id();
+    let Some(_guard) = single::acquire(&id) else {
+        if !single::show_existing(&id) {
+            let _ = w::HWND::NULL.MessageBox("IP 변경기가 이미 실행 중입니다.", "IP 변경기", co::MB::ICONINFORMATION);
+        }
+        return;
+    };
+    let app = MainWindow::new(&id);
     app.events();
     MAIN.with(|m| *m.borrow_mut() = Some(app.clone()));
     if let Err(e) = app.wnd.run_main(None) {
@@ -89,8 +100,9 @@ fn label(wnd: &gui::WindowMain, text: &str) -> gui::Label {
 }
 
 impl MainWindow {
-    fn new() -> Self {
+    fn new(class_name: &str) -> Self {
         let wnd = gui::WindowMain::new(gui::WindowMainOpts {
+            class_name,
             title: "IP 변경기",
             class_icon: gui::Icon::Id(1), // assets/app.rc의 1번 아이콘
             size: gui::dpi(W, H),
@@ -128,6 +140,7 @@ impl MainWindow {
                 config: RefCell::new(config),
                 adapters: RefCell::new(Vec::new()),
                 busy: Cell::new(false),
+                close_after_apply: Cell::new(false),
                 load_failed: Cell::new(load_err.is_some()),
                 fonts: FontCache::default(),
             }),
@@ -432,7 +445,7 @@ impl MainWindow {
         {
             let mut cfg = self.st.config.borrow_mut();
             cfg.last_interface = p.interface.trim().to_string();
-            cfg.record_applied(&p);
+            cfg.record_pending(&p);
         }
         self.save();
         self.render_adapters()?;
@@ -440,13 +453,12 @@ impl MainWindow {
         self.update_buttons();
         self.set_status(&format!("\"{}\" 적용 중...", p.name));
         let wnd = self.wnd.clone();
-        let name = p.name.clone();
         std::thread::spawn(move || {
             let res = net::execute(&plan);
             wnd.run_ui_thread(move || {
                 MAIN.with(|m| {
                     if let Some(app) = m.borrow().as_ref() {
-                        app.apply_done(&name, res);
+                        app.apply_done(&p, res);
                     }
                 });
                 Ok(())
@@ -455,17 +467,31 @@ impl MainWindow {
         Ok(())
     }
 
-    fn apply_done(&self, name: &str, res: Result<usize, String>) {
+    fn apply_done(&self, p: &Profile, res: Result<net::Applied, String>) {
         self.st.busy.set(false);
         self.update_buttons();
         let _ = self.refresh_adapters();
+        let name = &p.name;
+        if res.is_ok() {
+            // 이전 라우트 정리가 끝났으므로 기록을 이번 것으로 바꾼다
+            self.st.config.borrow_mut().record_applied(p);
+            self.save();
+        }
         match res {
-            Ok(0) => self.set_status(&format!("\"{name}\" 적용 완료")),
-            Ok(n) => self.set_status(&format!("\"{name}\" 적용 완료 (임시 라우트 {n}개 추가, 재부팅 시 사라짐)")),
+            Ok(r) if !r.errors.is_empty() => {
+                self.set_status(&format!("\"{name}\" 일부만 적용됨"));
+                let msg = format!("\"{name}\"의 IP 설정은 적용됐지만 다음 항목은 실패했습니다.\n\n{}", r.errors.join("\n\n"));
+                self.error_box("일부만 적용됨", &msg);
+            }
+            Ok(r) if r.routes == 0 => self.set_status(&format!("\"{name}\" 적용 완료")),
+            Ok(r) => self.set_status(&format!("\"{name}\" 적용 완료 (임시 라우트 {}개 추가, 재부팅 시 사라짐)", r.routes)),
             Err(e) => {
                 self.set_status(&format!("\"{name}\" 적용 실패"));
                 self.error_box("적용 실패", &format!("\"{name}\" 적용 실패\n\n{e}"));
             }
+        }
+        if self.st.close_after_apply.get() {
+            self.wnd.close();
         }
     }
 
@@ -500,6 +526,18 @@ impl MainWindow {
         self.wnd.on().wm_get_min_max_info(move |p| {
             let dpi = me.dpi();
             p.info.ptMinTrackSize = w::POINT::with(sc(MIN_W, dpi), sc(MIN_H, dpi));
+            Ok(())
+        });
+
+        // 적용 도중 닫으면 설정이 반만 바뀔 수 있으므로 끝난 뒤에 닫는다
+        let me = self.clone();
+        self.wnd.on().wm_close(move || {
+            if me.st.busy.get() {
+                me.st.close_after_apply.set(true);
+                me.set_status("적용이 끝나면 닫습니다...");
+            } else {
+                me.wnd.hwnd().DestroyWindow()?;
+            }
             Ok(())
         });
 

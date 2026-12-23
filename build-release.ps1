@@ -5,13 +5,15 @@ $prefix = $env:USERPROFILE
 
 # 환경 변수로 준 옵션은 .cargo/config.toml의 rustflags를 대신하므로 정적 링크 옵션도 함께 지정
 $flags = @('-Ctarget-feature=+crt-static', "--remap-path-prefix=$prefix=~", "--remap-path-prefix=$PSScriptRoot=.") # 뒤에 쓴 규칙이 우선
-$old = $env:CARGO_ENCODED_RUSTFLAGS, $env:CFLAGS
+$old = $env:CARGO_ENCODED_RUSTFLAGS, $env:IPCHANGER_NO_ADMIN
 try {
+    # 화면 테스트용 설정이 남아 있으면 관리자 권한 요구가 빠진 exe가 만들어진다
+    $env:IPCHANGER_NO_ADMIN = $null
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
     cargo build --release --locked
     if ($LASTEXITCODE -ne 0) { throw '빌드 실패' }
 } finally {
-    $env:CARGO_ENCODED_RUSTFLAGS, $env:CFLAGS = $old
+    $env:CARGO_ENCODED_RUSTFLAGS, $env:IPCHANGER_NO_ADMIN = $old
 }
 
 $exe = Join-Path $PSScriptRoot 'target\release\ip-changer.exe'

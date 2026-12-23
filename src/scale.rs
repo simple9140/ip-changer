@@ -129,6 +129,17 @@ fn place_in_monitor(hwnd: &w::HWND, hmon: &w::HMONITOR, anchor: Option<w::RECT>,
     let dpi = window_dpi(hwnd);
     fit_client_size(hwnd, dpi, cx, cy);
     if let Ok(rc) = hwnd.GetWindowRect() {
+        // 화면이 작으면 작업 영역 높이에 맞춘다(내용은 각 창의 layout이 줄여서 배치)
+        if rc.bottom - rc.top > wa.bottom - wa.top {
+            let _ = hwnd.SetWindowPos(
+                w::HwndPlace::None,
+                w::POINT::default(),
+                w::SIZE::with(rc.right - rc.left, wa.bottom - wa.top),
+                co::SWP::NOMOVE | co::SWP::NOZORDER | co::SWP::NOACTIVATE,
+            );
+        }
+    }
+    if let Ok(rc) = hwnd.GetWindowRect() {
         let (w_, h_) = (rc.right - rc.left, rc.bottom - rc.top);
         let x = center.left + ((center.right - center.left) - w_) / 2;
         let y = center.top + ((center.bottom - center.top) - h_) / 2;

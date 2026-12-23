@@ -83,8 +83,10 @@ pub fn watch(interval: std::time::Duration, on_change: impl Fn(Vec<AdapterInfo>)
 fn decode(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
-        // 한국어 Windows 콘솔 출력(CP949)
-        Err(_) => encoding_rs::EUC_KR.decode(bytes).0.into_owned(),
+        // 콘솔 출력은 Windows 언어마다 다른 문자 집합(한국어는 CP949)
+        Err(_) => w::MultiByteToWideChar(co::CP::OEMCP, co::MBC::NoValue, bytes)
+            .map(|v| String::from_utf16_lossy(&v))
+            .unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned()),
     }
 }
 
@@ -132,6 +134,89 @@ fn dhcp_address_target(args: &[String]) -> Option<&str> {
     }
 }
 
+/// netsh 전체 경로. 이름만 쓰면 exe와 같은 폴더의 가짜 netsh.exe가 관리자 권한으로 실행될 수 있다.
+/// (환경 변수는 사용자가 바꿀 수 있으므로 Windows API로 시스템 폴더를 얻음)
+fn netsh_path() -> Result<std::path::PathBuf, String> {
+    let dir = w::GetSystemDirectory().map_err(|e| format!("시스템 폴더 확인 실패: {e}"))?;
+    Ok(std::path::Path::new(&dir).join("netsh.exe"))
+}
+
+/// netsh 한 번 실행
+fn netsh(args: &[String]) -> Result<(), String> {
+    let out = Command::new(netsh_path()?)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("netsh 실행 실패: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stdout = decode(&out.stdout).trim().to_string();
+    let stderr = decode(&out.stderr).trim().to_string();
+    let msg = if !stdout.is_empty() { stdout } else { stderr };
+    Err(format!("netsh {}\n→ {}", args.join(" "), msg))
+}
+
+/// 적용 결과. 주소 설정에는 성공했고, `errors`에는 그 뒤에 실패한 항목이 담긴다.
+#[derive(Debug, Default, PartialEq)]
+pub struct Applied {
+    /// 추가한 라우트 수
+    pub routes: usize,
+    pub errors: Vec<String>,
+}
+
+/// 적용 계획 실행. Err면 주소를 바꾸지 못한 것이고, 지웠던 임시 라우트는 되살려 둔다.
+pub fn execute(plan: &ApplyPlan) -> Result<Applied, String> {
+    // 라우트가 여러 개 실패해도 오래 걸리지 않게 재시도 시간은 모두 합쳐 10초
+    run_plan(plan, std::time::Duration::from_secs(10), &mut |c| match netsh(c) {
+        // 이미 DHCP면 netsh가 실패로 끝나지만 원하는 상태이므로 성공으로 본다
+        Err(_) if dhcp_address_target(c).is_some_and(dhcp_enabled) => Ok(()),
+        r => r,
+    })
+}
+
+fn run_plan(
+    plan: &ApplyPlan,
+    retry_for: std::time::Duration,
+    run: &mut dyn FnMut(&[String]) -> Result<(), String>,
+) -> Result<Applied, String> {
+    // 1) 다른 프로필의 임시 라우트 정리(없으면 오류 나므로 무시)
+    let removed: Vec<_> = plan.cleanup.iter().filter(|(del, _)| run(del).is_ok()).collect();
+    // 2) IP/DNS. 주소를 바꾸지 못하면 멈추고, DNS만 실패하면 나머지는 계속
+    let mut done = Applied::default();
+    for (i, c) in plan.main.iter().enumerate() {
+        if let Err(e) = run(c) {
+            if i == 0 {
+                for (_, add) in removed {
+                    let _ = run(add);
+                }
+                return Err(e);
+            }
+            done.errors.push(format!("DNS 설정 실패\n{e}"));
+        }
+    }
+    // 3) 임시 라우트: 기존 것 삭제 후 추가. 주소 적용 직후(특히 DHCP)엔
+    //    게이트웨이에 아직 닿지 않아 실패할 수 있으므로 잠시 재시도
+    let deadline = std::time::Instant::now() + retry_for;
+    for (del, add) in &plan.routes {
+        let _ = run(del);
+        loop {
+            match run(add) {
+                Ok(()) => {
+                    done.routes += 1;
+                    break;
+                }
+                Err(e) if std::time::Instant::now() >= deadline => {
+                    done.errors.push(format!("라우트 추가 실패\n{e}"));
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_secs(1)),
+            }
+        }
+    }
+    Ok(done)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +234,54 @@ mod tests {
             println!("{} | dhcp={}", a.name, dhcp_enabled(&a.name));
         }
         assert!(!dhcp_enabled("없는 인터페이스"));
+    }
+
+    /// 실제 netsh 대신 `fail`에 든 말이 있는 명령만 실패시키고, 실행한 명령을 기록한다
+    fn run_fake(fail: &[&str]) -> (Result<Applied, String>, Vec<String>) {
+        use crate::profile::{Profile, Route};
+        let route = |dest: &str| Route { dest: dest.into(), mask: "255.255.0.0".into(), ..Default::default() };
+        let old = Profile { interface: "e".into(), routes: vec![route("10.9.0.0")], ..Default::default() };
+        let p = Profile {
+            interface: "e".into(),
+            ip: "10.0.0.2".into(),
+            mask: "255.255.255.0".into(),
+            dns1: "8.8.8.8".into(),
+            routes: vec![route("10.1.0.0"), route("10.2.0.0")],
+            ..Default::default()
+        };
+        let mut log = vec![];
+        let r = run_plan(&p.apply_plan(&[old], &[]), std::time::Duration::ZERO, &mut |c| {
+            let line = c.join(" ");
+            log.push(line.clone());
+            if fail.iter().any(|f| line.contains(f)) { Err(line) } else { Ok(()) }
+        });
+        (r, log)
+    }
+
+    #[test]
+    fn plan_reports_partial_failure_and_tries_everything() {
+        assert_eq!(run_fake(&[]).0, Ok(Applied { routes: 2, errors: vec![] }));
+        let (r, _) = run_fake(&["dnsservers", "add route prefix=10.1"]);
+        let r = r.unwrap();
+        assert_eq!((r.routes, r.errors.len()), (1, 2), "DNS와 첫 라우트가 실패해도 둘째 라우트는 추가");
+    }
+
+    #[test]
+    fn address_failure_restores_removed_routes() {
+        let (r, log) = run_fake(&["set address"]);
+        assert!(r.is_err());
+        assert!(log.last().unwrap().contains("add route prefix=10.9.0.0/16"), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("10.1.0.0")));
+        // 원래 없던 라우트는 되살리지 않는다
+        let (_, log) = run_fake(&["set address", "delete route"]);
+        assert!(!log.iter().any(|l| l.contains("add route")), "{log:?}");
+    }
+
+    #[test]
+    fn decodes_console_output() {
+        assert_eq!(decode("요소가 없습니다.".as_bytes()), "요소가 없습니다.");
+        // OEM 문자 집합이 무엇이든 ASCII 부분은 남고 실패하지 않는다
+        assert!(decode(&[b'a', 0xb0, 0xa1, b'z']).starts_with('a'));
     }
 
     fn ad(name: &str, up: bool) -> AdapterInfo {
@@ -187,61 +320,4 @@ mod tests {
         }
         assert!(!list.is_empty());
     }
-}
-
-/// netsh 전체 경로. 이름만 쓰면 exe와 같은 폴더의 가짜 netsh.exe가 관리자 권한으로 실행될 수 있다.
-/// (환경 변수는 사용자가 바꿀 수 있으므로 Windows API로 시스템 폴더를 얻음)
-fn netsh_path() -> Result<std::path::PathBuf, String> {
-    let dir = w::GetSystemDirectory().map_err(|e| format!("시스템 폴더 확인 실패: {e}"))?;
-    Ok(std::path::Path::new(&dir).join("netsh.exe"))
-}
-
-/// netsh 한 번 실행
-fn netsh(args: &[String]) -> Result<(), String> {
-    let out = Command::new(netsh_path()?)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("netsh 실행 실패: {e}"))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let stdout = decode(&out.stdout).trim().to_string();
-    let stderr = decode(&out.stderr).trim().to_string();
-    let msg = if !stdout.is_empty() { stdout } else { stderr };
-    Err(format!("netsh {}\n→ {}", args.join(" "), msg))
-}
-
-/// 적용 계획 실행. 성공 시 추가한 라우트 수를 돌려줌.
-pub fn execute(plan: &ApplyPlan) -> Result<usize, String> {
-    // 1) 다른 프로필의 임시 라우트 정리(없으면 오류 나므로 무시)
-    for c in &plan.cleanup {
-        let _ = netsh(c);
-    }
-    // 2) IP/DNS
-    for c in &plan.main {
-        if let Err(e) = netsh(c) {
-            // 이미 DHCP면 netsh가 실패로 끝나지만 원하는 상태이므로 계속 진행
-            if !dhcp_address_target(c).is_some_and(dhcp_enabled) {
-                return Err(e);
-            }
-        }
-    }
-    // 3) 임시 라우트: 기존 것 삭제 후 추가. 주소 적용 직후(특히 DHCP)엔
-    //    게이트웨이에 아직 닿지 않아 실패할 수 있으므로 최대 10초 재시도
-    for (del, add) in &plan.routes {
-        let _ = netsh(del);
-        let mut last = Ok(());
-        for attempt in 0..10 {
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-            }
-            last = netsh(add);
-            if last.is_ok() {
-                break;
-            }
-        }
-        last.map_err(|e| format!("IP 설정은 적용됐지만 라우트 추가에 실패했습니다.\n{e}"))?;
-    }
-    Ok(plan.routes.len())
 }

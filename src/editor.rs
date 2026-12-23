@@ -176,10 +176,15 @@ impl Editor {
     }
 
     fn layout(&self, dpi: u32) {
+        // 작은 화면에서는 창이 H보다 낮게 만들어진다: 라우트 목록, 줄 간격 순으로 줄인다
+        let client_h = self.wnd.hwnd().GetClientRect().map(|r| w::MulDiv(r.bottom, 96, dpi as i32)).unwrap_or(H);
+        let short = (H - client_h).max(0);
+        let row = ROW - ((short - 72 + 7) / 8).clamp(0, 5);
+        let list_h = 120 - (short - (ROW - row) * 8).clamp(0, 72);
         for (i, l) in self.labels.iter().enumerate() {
-            place(l.hwnd(), dpi, M, M + i as i32 * ROW + 4, LBL_W, 20);
+            place(l.hwnd(), dpi, M, M + i as i32 * row + 4, LBL_W, 20);
         }
-        let fy = |i: i32| M + i * ROW;
+        let fy = |i: i32| M + i * row;
         place(self.txt_name.hwnd(), dpi, FIELD_X, fy(0), FIELD_W, 24);
         place(self.cmb_iface.hwnd(), dpi, FIELD_X, fy(1), FIELD_W, 300);
         place(self.chk_all_ifaces.hwnd(), dpi, FIELD_X + FIELD_W + 12, fy(1) + 2, 200, 22);
@@ -190,8 +195,8 @@ impl Editor {
         }
         let y = fy(8) + 8;
         place(self.lbl_routes.hwnd(), dpi, M, y, W - 2 * M, 20);
-        place(self.lv_routes.hwnd(), dpi, M, y + 24, W - 2 * M, 120);
-        let cy = y + 24 + 120 + 8;
+        place(self.lv_routes.hwnd(), dpi, M, y + 24, W - 2 * M, list_h);
+        let cy = y + 24 + list_h + 8;
         let xs = [(M, 140), (M + 148, 140), (M + 296, 180), (M + 484, 60)];
         for (i, (x, w)) in xs.iter().enumerate() {
             place(self.route_caps[i].hwnd(), dpi, *x, cy, *w + 40, 18);
@@ -204,8 +209,8 @@ impl Editor {
         place(self.btn_radd.hwnd(), dpi, M, by, 100, 28);
         place(self.btn_rmod.hwnd(), dpi, M + 108, by, 80, 28);
         place(self.btn_rdel.hwnd(), dpi, M + 196, by, 80, 28);
-        place(self.btn_ok.hwnd(), dpi, W - M - 188, H - M - 30, 90, 30);
-        place(self.btn_cancel.hwnd(), dpi, W - M - 90, H - M - 30, 90, 30);
+        place(self.btn_ok.hwnd(), dpi, W - M - 188, H - short - M - 30, 90, 30);
+        place(self.btn_cancel.hwnd(), dpi, W - M - 90, H - short - M - 30, 90, 30);
         for (i, (_, w)) in ROUTE_COLS.iter().enumerate() {
             { let c = self.lv_routes.cols().get(i as _);
                 let _ = c.set_width(scale::sc(*w, dpi));
@@ -235,7 +240,7 @@ impl Editor {
         self.txt_gw.set_text(&p.gateway)?;
         self.txt_dns1.set_text(&p.dns1)?;
         self.txt_dns2.set_text(&p.dns2)?;
-        self.txt_rmask.set_text("255.255.255.0")?;
+        self.clear_route_inputs()?;
         self.refresh_routes()?;
         self.set_dhcp_enabled();
         self.update_route_buttons();
@@ -298,6 +303,21 @@ impl Editor {
             gateway: self.txt_rgw.text()?.trim().to_string(),
             metric: self.txt_rmetric.text()?.trim().to_string(),
         })
+    }
+
+    fn clear_route_inputs(&self) -> w::AnyResult<()> {
+        self.txt_rdest.set_text("")?;
+        self.txt_rmask.set_text("255.255.255.0")?;
+        self.txt_rgw.set_text("")?;
+        self.txt_rmetric.set_text("")?;
+        Ok(())
+    }
+
+    /// 입력칸에 적었지만 [라우트 추가]나 [수정]을 누르지 않아 목록에 없는 라우트가 있는지
+    fn has_unsaved_route(&self) -> w::AnyResult<bool> {
+        let r = self.route_from_inputs()?;
+        let empty = r.dest.is_empty() && r.gateway.is_empty() && r.metric.is_empty();
+        Ok(!empty && !self.st.profile.borrow().trimmed().routes.contains(&r))
     }
 
     fn error_box(&self, msg: &str) {
@@ -394,6 +414,7 @@ impl Editor {
             if let Some(i) = me.selected_route() {
                 me.st.profile.borrow_mut().routes.remove(i);
                 me.refresh_routes()?;
+                me.clear_route_inputs()?;
                 me.update_route_buttons();
             }
             Ok(())
@@ -405,6 +426,15 @@ impl Editor {
             let errs = p.validate();
             if !errs.is_empty() {
                 me.error_box(&errs.join("\n"));
+                return Ok(());
+            }
+            if me.has_unsaved_route()?
+                && !crate::popup::confirm(
+                    me.wnd.hwnd(),
+                    "추가하지 않은 라우트",
+                    "입력칸에 적은 라우트가 목록에 없습니다.\n[라우트 추가]나 [수정]을 눌러야 저장됩니다.\n\n이 내용을 버리고 저장할까요?",
+                )
+            {
                 return Ok(());
             }
             *me.st.result.borrow_mut() = Some(p);

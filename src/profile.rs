@@ -118,8 +118,9 @@ impl Route {
 #[derive(Debug, Default)]
 pub struct ApplyPlan {
     /// 같은 인터페이스를 쓰는 다른 프로필의 임시 라우트 제거(오류 무시)
-    pub cleanup: Vec<Vec<String>>,
-    /// IP/DNS 설정(실패 시 중단)
+    /// (삭제, 되살리기) 쌍. IP 설정에 실패하면 실제로 지운 것을 되살린다
+    pub cleanup: Vec<(Vec<String>, Vec<String>)>,
+    /// IP/DNS 설정. 첫 명령(주소)이 실패하면 중단
     pub main: Vec<Vec<String>>,
     /// (삭제, 추가) 쌍. 삭제 오류는 무시, 추가는 재시도
     pub routes: Vec<(Vec<String>, Vec<String>)>,
@@ -201,7 +202,18 @@ pub fn set_aside(path: &Path) -> Result<Option<PathBuf>, String> {
 }
 
 impl Config {
-    /// 프로필 적용 직전에 호출: 이 인터페이스의 라우트 기록을 이번에 추가할 것으로 교체
+    /// 프로필 적용 직전에 호출: 이번에 추가할 라우트를 기록에 더한다.
+    /// 이전 기록은 정리가 끝날 때(`record_applied`)까지 남겨, 중간에 멈춰도 다음에 정리할 수 있게 한다.
+    pub fn record_pending(&mut self, p: &Profile) {
+        for r in &p.routes {
+            let a = AppliedRoute { interface: p.interface.trim().to_string(), route: r.trimmed() };
+            if !self.applied_routes.contains(&a) {
+                self.applied_routes.push(a);
+            }
+        }
+    }
+
+    /// IP 설정에 성공한 뒤 호출: 이 인터페이스의 라우트 기록을 이번에 추가한 것으로 교체
     pub fn record_applied(&mut self, p: &Profile) {
         let iface = p.interface.trim();
         self.applied_routes.retain(|a| a.interface != iface);
@@ -238,6 +250,20 @@ fn parse_ip(label: &str, s: &str) -> Result<Ipv4Addr, String> {
         .map_err(|_| format!("{label} 형식이 올바르지 않습니다: \"{}\"", s.trim()))
 }
 
+/// PC나 게이트웨이의 주소로 쓸 수 있는 값인지 (0.x, 127.x, 224.x 이상은 불가)
+fn check_host(label: &str, a: Ipv4Addr) -> Result<(), String> {
+    match a.octets()[0] {
+        0 | 127 | 224..=255 => Err(format!("{label}로 쓸 수 없는 값입니다: {a}")),
+        _ => Ok(()),
+    }
+}
+
+/// 네트워크 주소나 브로드캐스트 주소인지. /31, /32에는 그런 구분이 없다.
+fn is_network_or_broadcast(a: Ipv4Addr, mask: Ipv4Addr) -> bool {
+    let host = u32::from(a) & !u32::from(mask);
+    !u32::from(mask) > 1 && (host == 0 || host == !u32::from(mask))
+}
+
 fn is_valid_mask(m: Ipv4Addr) -> bool {
     let v = u32::from(m);
     let inv = !v;
@@ -260,19 +286,42 @@ impl Profile {
         if self.dhcp {
             return errs;
         }
-        if let Err(e) = parse_ip("IP 주소", &self.ip) {
-            errs.push(e);
-        }
-        match parse_ip("서브넷 마스크", &self.mask) {
-            Ok(m) if !is_valid_mask(m) => {
-                errs.push(format!("서브넷 마스크 값이 올바르지 않습니다: {m}"))
-            }
-            Err(e) => errs.push(e),
-            _ => {}
-        }
-        if !self.gateway.trim().is_empty() {
-            if let Err(e) = parse_ip("게이트웨이", &self.gateway) {
+        // 형식이 맞고 주소로 쓸 수 있는 값
+        let mut host = |label: &str, s: &str| match parse_ip(label, s).and_then(|a| check_host(label, a).map(|_| a)) {
+            Ok(a) => Some(a),
+            Err(e) => {
                 errs.push(e);
+                None
+            }
+        };
+        let ip = host("IP 주소", &self.ip);
+        let gw = if self.gateway.trim().is_empty() { None } else { host("게이트웨이", &self.gateway) };
+        let mask = match parse_ip("서브넷 마스크", &self.mask) {
+            Ok(m) if !is_valid_mask(m) => {
+                errs.push(format!("서브넷 마스크 값이 올바르지 않습니다: {m}"));
+                None
+            }
+            Ok(m) => Some(m),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        if let (Some(ip), Some(m)) = (ip, mask) {
+            if is_network_or_broadcast(ip, m) {
+                errs.push(format!("IP 주소 {ip}는 마스크 {m}의 네트워크/브로드캐스트 주소라서 쓸 수 없습니다."));
+            }
+        }
+        if let (Some(ip), Some(gw)) = (ip, gw) {
+            if ip == gw {
+                errs.push("게이트웨이가 IP 주소와 같습니다.".into());
+            } else if let Some(m) = mask {
+                // /31, /32는 게이트웨이가 범위 밖에 있는 구성이 실제로 쓰이므로 막지 않는다
+                if !u32::from(m) > 1 && (u32::from(ip) ^ u32::from(gw)) & u32::from(m) != 0 {
+                    errs.push(format!("게이트웨이 {gw}가 IP 주소와 같은 네트워크에 있지 않습니다 (마스크 {m})."));
+                } else if is_network_or_broadcast(gw, m) {
+                    errs.push(format!("게이트웨이 {gw}는 네트워크/브로드캐스트 주소라서 쓸 수 없습니다."));
+                }
             }
         }
         if !self.dns1.trim().is_empty() {
@@ -365,8 +414,8 @@ impl Profile {
             if self.routes.iter().any(|x| x.trimmed() == r.trimmed()) {
                 continue;
             }
-            let cmd = r.delete_cmd(iface);
-            if !cleanup.contains(&cmd) {
+            let cmd = (r.delete_cmd(iface), r.add_cmd(iface));
+            if !cleanup.iter().any(|(del, _)| *del == cmd.0) {
                 cleanup.push(cmd);
             }
         }
@@ -463,7 +512,7 @@ mod tests {
         let plan = a.apply_plan(&[a.clone(), b, c], &[]);
         // b의 10.20(같은 인터페이스)만 정리, a와 겹치는 라우트·다른 인터페이스(c)는 제외
         assert_eq!(plan.cleanup.len(), 1);
-        assert!(plan.cleanup[0].join(" ").contains("prefix=10.20.0.0/16"));
+        assert!(plan.cleanup[0].0.join(" ").contains("prefix=10.20.0.0/16"));
         assert_eq!(plan.main.len(), 3);
         assert_eq!(plan.routes.len(), 1);
     }
@@ -478,7 +527,7 @@ mod tests {
         edited.routes.clear();
         cfg.profiles[0] = edited.clone();
         let plan = edited.apply_plan(&cfg.profiles, &cfg.applied_routes);
-        assert_eq!(plan.cleanup, [old.routes[0].delete_cmd("이더넷 2")]);
+        assert_eq!(plan.cleanup, [(old.routes[0].delete_cmd("이더넷 2"), old.routes[0].add_cmd("이더넷 2"))]);
         // 프로필을 삭제하고 다른 프로필을 적용해도 정리됨, 다른 인터페이스는 건드리지 않음
         let dhcp = Profile { interface: "이더넷 2".into(), dhcp: true, ..Default::default() };
         let wifi = Profile { interface: "Wi-Fi".into(), dhcp: true, ..Default::default() };
@@ -491,6 +540,44 @@ mod tests {
         assert_eq!(cfg.applied_routes.len(), 1);
         cfg.record_applied(&dhcp);
         assert!(cfg.applied_routes.is_empty());
+    }
+
+    #[test]
+    fn validation_checks_address_ranges() {
+        let errs = |ip: &str, mask: &str, gateway: &str| {
+            Profile { ip: ip.into(), mask: mask.into(), gateway: gateway.into(), ..static_profile() }.validate()
+        };
+        assert!(errs("192.168.0.50", "255.255.255.0", "").is_empty());
+        for (ip, mask, gw) in [
+            ("0.0.0.0", "255.255.255.0", ""),
+            ("127.0.0.1", "255.0.0.0", ""),
+            ("224.0.0.1", "255.255.255.0", ""),
+            ("192.168.0.0", "255.255.255.0", ""),
+            ("192.168.0.255", "255.255.255.0", ""),
+            ("192.168.0.50", "255.255.255.0", "192.168.0.50"),
+            ("192.168.0.50", "255.255.255.0", "192.168.1.1"),
+            ("192.168.0.50", "255.255.255.0", "192.168.0.255"),
+        ] {
+            assert_eq!(errs(ip, mask, gw).len(), 1, "{ip} {mask} {gw}");
+        }
+        // /31, /32는 허용
+        assert!(errs("10.0.0.0", "255.255.255.254", "10.0.0.1").is_empty());
+        assert!(errs("10.0.0.5", "255.255.255.255", "10.0.0.1").is_empty());
+    }
+
+    #[test]
+    fn pending_routes_keep_old_record_until_done() {
+        let old = static_profile();
+        let mut new = static_profile();
+        new.routes[0].dest = "10.20.0.0".into();
+        let mut cfg = Config::default();
+        cfg.record_applied(&old);
+        cfg.record_pending(&new);
+        cfg.record_pending(&new);
+        assert_eq!(cfg.applied_routes.len(), 2);
+        cfg.record_applied(&new);
+        assert_eq!(cfg.applied_routes.len(), 1);
+        assert_eq!(cfg.applied_routes[0].route, new.routes[0]);
     }
 
     #[test]

@@ -45,6 +45,8 @@ cargo build --release
 # 결과: target\release\ip-changer.exe
 ```
 
+배포용은 `build-release.ps1`로 빌드합니다. exe에 이 PC의 사용자 폴더 경로가 남지 않게 하고, 남아 있으면 실패로 끝납니다.
+
 - 단위 테스트: `cargo test --lib` (exe에는 관리자 매니페스트가 붙어 있어서 테스트는 라이브러리에서만 실행)
 - 화면만 확인할 때(UAC 없이 실행): `$env:IPCHANGER_NO_ADMIN=1; cargo build --release --target-dir target-noadmin`
 - 아이콘 다시 만들기: `python assets/draw_icon.py` (Pillow 필요)
@@ -66,3 +68,7 @@ cargo build --release
 | `src/popup.rs` | 소유 창 가운데에 뜨는 알림/확인 창 |
 | `app.manifest` | 공용 컨트롤 v6, Per-Monitor V2 |
 | `assets/` | 아이콘, 버전 정보 리소스 |
+
+## 라이선스
+
+[MIT](LICENSE) © 2026 fox

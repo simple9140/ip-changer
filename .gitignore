@@ -3,3 +3,4 @@
 /*.exe
 profiles.toml
 profiles.toml.bak*
+profiles.toml.tmp

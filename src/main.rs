@@ -12,8 +12,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use winsafe::{self as w, co, gui, prelude::*};
 
-/// 상태 표시줄 오른쪽 끝에 표시(앞의 탭 = 칸 가운데 정렬, 오른쪽 정렬은 크기 조절 손잡이에 가려짐)
-const VERSION_TEXT: &str = concat!("\tv", env!("CARGO_PKG_VERSION"));
+/// 버전과 제작자. 상태 표시줄 오른쪽 끝에 표시(앞의 탭 = 칸 가운데 정렬, 오른쪽 정렬은 크기 조절 손잡이에 가려짐)
+const VERSION_TEXT: &str = concat!("\tv", env!("CARGO_PKG_VERSION"), " · fox");
 /// 어댑터 상태 자동 확인 주기
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -122,7 +122,7 @@ impl MainWindow {
             btn_add: button(&wnd, "추가"),
             btn_edit: button(&wnd, "편집"),
             btn_delete: button(&wnd, "삭제"),
-            status: gui::StatusBar::new(&wnd, &[gui::SbPart::Proportional(7), gui::SbPart::Proportional(1)]),
+            status: gui::StatusBar::new(&wnd, &[gui::SbPart::Proportional(3), gui::SbPart::Proportional(1)]),
             wnd,
             st: Rc::new(State {
                 config: RefCell::new(config),

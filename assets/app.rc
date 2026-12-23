@@ -17,6 +17,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "IP 변경기"
       VALUE "ProductName", "IP 변경기"
+      VALUE "CompanyName", "fox"
+      VALUE "LegalCopyright", "Copyright (c) 2026 fox"
       VALUE "FileVersion", APP_VERSION_STR
       VALUE "ProductVersion", APP_VERSION_STR
       VALUE "OriginalFilename", "ip-changer.exe"

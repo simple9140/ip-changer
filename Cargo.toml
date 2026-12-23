@@ -1,7 +1,9 @@
 [package]
 name = "ip-changer"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
+authors = ["fox"]
+license = "MIT"
 
 [[bin]]
 name = "ip-changer"

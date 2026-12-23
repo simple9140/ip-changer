@@ -174,6 +174,12 @@ mod tests {
     }
 
     #[test]
+    fn netsh_uses_full_path() {
+        let p = netsh_path().unwrap();
+        assert!(p.is_absolute() && p.is_file(), "{}", p.display());
+    }
+
+    #[test]
     fn adapters_listed() {
         let list = super::list_adapters().unwrap();
         for a in &list {
@@ -183,9 +189,16 @@ mod tests {
     }
 }
 
+/// netsh 전체 경로. 이름만 쓰면 exe와 같은 폴더의 가짜 netsh.exe가 관리자 권한으로 실행될 수 있다.
+/// (환경 변수는 사용자가 바꿀 수 있으므로 Windows API로 시스템 폴더를 얻음)
+fn netsh_path() -> Result<std::path::PathBuf, String> {
+    let dir = w::GetSystemDirectory().map_err(|e| format!("시스템 폴더 확인 실패: {e}"))?;
+    Ok(std::path::Path::new(&dir).join("netsh.exe"))
+}
+
 /// netsh 한 번 실행
 fn netsh(args: &[String]) -> Result<(), String> {
-    let out = Command::new("netsh")
+    let out = Command::new(netsh_path()?)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()

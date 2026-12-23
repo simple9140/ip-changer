@@ -153,6 +153,36 @@ pub fn config_path() -> PathBuf {
         .join("profiles.toml")
 }
 
+/// 저장 중에 꺼져도 기존 파일이 깨지지 않도록 임시 파일에 다 쓴 뒤 한 번에 교체한다.
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let replace = || {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        // OneDrive·백신이 파일을 잠깐 잡고 있을 수 있어 짧게 재시도
+        let mut left = 10;
+        loop {
+            match std::fs::rename(&tmp, path) {
+                Err(_) if left > 0 => {
+                    left -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                r => return r,
+            }
+        }
+    };
+    let res = replace();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 /// 읽지 못한 설정 파일을 덮어쓰지 않도록 `profiles.toml.bak`(있으면 `.bak2`, `.bak3`…)으로 옮긴다.
 /// 원본이 없으면 None.
 pub fn set_aside(path: &Path) -> Result<Option<PathBuf>, String> {
@@ -197,7 +227,7 @@ impl Config {
     pub fn save(&self) -> Result<(), String> {
         let path = config_path();
         let text = toml::to_string_pretty(self).map_err(|e| format!("설정 직렬화 실패: {e}"))?;
-        std::fs::write(&path, text)
+        write_atomic(&path, &text)
             .map_err(|e| format!("설정 파일을 저장할 수 없습니다 ({}): {e}", path.display()))
     }
 }
@@ -461,6 +491,25 @@ mod tests {
         assert_eq!(cfg.applied_routes.len(), 1);
         cfg.record_applied(&dhcp);
         assert!(cfg.applied_routes.is_empty());
+    }
+
+    #[test]
+    fn write_atomic_replaces_and_keeps_original_on_failure() {
+        let dir = std::env::temp_dir().join(format!("ip-changer-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles");
+        write_atomic(&path, "처음").unwrap();
+        write_atomic(&path, "다음").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "다음");
+        // 다른 프로그램이 파일을 잡고 있어 교체하지 못하면 원본은 그대로, 임시 파일은 정리
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+            assert!(write_atomic(&path, "실패").is_err());
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "다음");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

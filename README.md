@@ -73,3 +73,5 @@ cargo build --release
 ## 라이선스
 
 [MIT](LICENSE) © 2026 fox
+
+exe에 들어간 외부 라이브러리의 라이선스는 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)에 있습니다. exe를 배포할 때 함께 올립니다.
